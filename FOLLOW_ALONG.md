@@ -16,10 +16,10 @@ The project currently demonstrates several useful distributed-systems building b
 - **Recoverable, ordered Clear:** a UUID operation ID and durable prepare/commit/finalize records let the coordinator resume interrupted cross-shard Clear after restart. Once every participant commits deletion, shards add Clear events to affected tiles' ordered operation logs.
 - **Browser resynchronization:** live draw/Clear events carry durable per-tile sequence positions. The browser ignores duplicates and reconnects for an authoritative snapshot if it sees a sequence gap.
 - **Snapshot replay and verification:** shards can store a durable per-tile checkpoint, restore it, and replay later draw, Clear, and Undo log entries. `/hash` computes a canonical SHA-256 over visible canvas colors.
-- **User-aware undo:** each session can attempt to undo its latest draw up to ten times. Undo only restores the prior pixel if that session still owns the current value; another user's overwrite is preserved.
+- **User-aware undo:** each session has up to ten recent undoable logical actions, including Clear. A new action evicts the oldest eligible one when the stack is full. Undo preserves newer writes and Clear Undo restores only unchanged, still-empty pixels.
 - **Storage isolation:** each shard service has a distinct SQLite file in its own named Docker volume. The same DB also contains sample infrastructure records.
 
-The browser talks to the coordinator only. It accepts draw, Undo, and Clear HTTP requests, routes tile operations to shards, and sends WebSocket updates only after the assigned shard confirms them. Clear uses durable coordinator and shard prepare/commit/finalize records. Session mappings and a coordinator pixel cache are held in process memory, while session identity, ownership, per-session undo attempts, and draw action order are stored in coordinator SQLite. Docker source/configuration exists, but live container verification must be established on a machine with Docker.
+The browser talks to the coordinator only. It accepts draw, Undo, and Clear HTTP requests, routes tile operations to shards, and sends WebSocket updates only after the assigned shard confirms them. Clear uses durable coordinator and shard prepare/commit/finalize records. Session mappings and a coordinator pixel cache are held in process memory, while session identity, draw action order, the bounded undo stack, Clear pre-state, and retry results are stored in coordinator SQLite. Docker source/configuration exists, but live container verification must be established on a machine with Docker.
 
 Docker containers simulate distinct processes and service identities on one physical computer. A Compose network gives each service a DNS name, and named volumes keep each shard database across container restarts. This is a useful local distributed-systems lab, but it is not a simulation of separate physical computers or networks with independent failures.
 
@@ -39,7 +39,11 @@ The WebSocket's first `state` message contains the complete current pixel map an
 
 ### Undo, durable tile snapshots, replay, and hashes
 
-The coordinator records each session's successful draws and their previous pixel values. **Undo last draw** targets that session's most recent draw that has not already had an undo attempt. A successful undo restores the previous owner and color, or deletes the pixel if it was empty before the draw. If another session has overwritten the pixel, undo is recorded as skipped and leaves the newer pixel alone. Each session has at most ten undo attempts; reusing an `X-Operation-ID` retries the same attempt without consuming another slot. The shard logs both successful and skipped Undo events at the tile's next sequence, so migration and replay preserve their result.
+The coordinator records successful draw actions and pre-Clear pixels durably. Each session has a rolling stack with up to ten undoable logical actions. A successful draw adds one action; an effective Clear adds one action even if it removed many pixels. When a new action arrives to a full stack, the oldest still-undoable entry is evicted. Evicted entries stay in shard operation history for recovery and replay but cannot be undone. Undo consumes the newest eligible action. An empty stack returns `nothing_to_undo`; it does not spend a lifetime allowance. Repeating an `X-Operation-ID` returns the stored response and does not consume another entry.
+
+Draw Undo asks the current tile owner to restore the pixel state from before that draw. If a newer write replaced it, the shard records `skipped` and preserves the current pixel. Clear Undo is a recoverable compensation across the Clear's affected tiles. For each coordinate, the current shard checks the Clear's sequence and its later tile log; it restores only if no operation touched that coordinate after Clear and the coordinate remains empty. Thus a later write by another user is preserved, even if it was later deleted. Each shard writes one idempotent `undo_clear` tile event containing restored pixels. If an owner shard is unavailable partway through, the same pending operation ID retries prior participants safely; later draws, Clear, and migration wait until retry resolves. Cross-shard undo is recoverable, not atomic.
+
+`GET /undo/state` and each WebSocket snapshot show the authoritative available count from 0 to 10. The coordinator sends count updates to all connected tabs using the same session cookie. A pending Undo or Clear request ID is kept in browser local storage only so a refresh can retry the same coordinator-recorded action; the browser is not the source of undo history.
 
 An active shard creates a durable checkpoint with `POST /tiles/{tile_id}/snapshots`. The response includes a snapshot ID, owner epoch, last tile sequence, and pixel count. `POST /tiles/{tile_id}/snapshots/{snapshot_id}/restore` installs that checkpoint's pixels and replays all later operations in sequence, including Clear and Undo. Restore fails rather than committing partial data if the log has a gap. A saved checkpoint lives in the same named shard volume as its operation log; losing that volume loses both. These are per-tile checkpoints, not a cross-shard snapshot catalog.
 
@@ -64,7 +68,9 @@ $expectedHash -eq $restoredHash
 
 The final PowerShell expression should print `True`; the restore response should report `status: restored` and the same last sequence as before restore. Shard 2 is the configured owner of tile `tile-00-01`. `docker compose exec` uses the container's internal port; Windows only publishes coordinator port `8000`.
 
-To verify the Undo button manually, draw a pixel twice with one session and click **Undo last draw** once; it should restore the first color. Then overwrite the pixel from another browser profile and click Undo in the original profile; the response reports a skipped undo and the newer color stays. The UI reports attempts used out of ten; an eleventh new attempt receives HTTP 429.
+To verify the rolling Undo stack, draw a pixel twice in one session. The button should show `Undo (2)`; click it once and confirm it restores the first color and changes to `Undo (1)`. Click again to undo the earlier draw. With no actions left, it shows `Undo (0)` and is disabled; clicking Undo with an empty stack through the API returns `nothing_to_undo` rather than a lifetime-limit error. Draw more than ten distinct actions and confirm the button stays capped at `Undo (10)`; the oldest still-undoable action is evicted. Refresh the page and confirm the count is unchanged.
+
+To verify Clear as one undo action, draw several pixels, click **Clear my pixels**, and confirm the Undo count rises by one, regardless of how many pixels were cleared. Click Undo once and confirm eligible pixels return; click Undo again and confirm it targets the preceding draw action. To verify collaboration safety, let another browser profile draw over one cleared coordinate before Undo. Clear Undo must restore other unchanged coordinates and preserve that newer pixel. A partial multi-shard Clear Undo remains pending; retry with the same operation ID after the shard returns. It reports a partial/recoverable result rather than claiming atomic completion.
 
 To verify missed-update recovery in two browser tabs, open the canvas in both tabs using the same browser profile. In the first tab, open Developer Tools, select **Network**, and enable **Offline**. In the second tab, draw a pixel. Restore the first tab's network connection. It should briefly show **Disconnected — reconnecting...**, then return to **Connected — live collaboration enabled** with the missed pixel visible. Draw again and confirm both tabs update. A repeated event is ignored using its per-tile sequence; a skipped sequence triggers reconnect and an authoritative redraw.
 
@@ -104,7 +110,7 @@ To verify a Clear interrupted by a shard outage without deleting data:
 1. Open `http://localhost:8000/`, draw one or more pixels, then run `docker compose stop shard-2` in PowerShell.
 2. Click **Clear my pixels**. The request returns an incomplete message and retains its operation ID in that page. The coordinator records the intent and retries it in the background.
 3. Simulate a coordinator restart while the shard is still stopped with `docker compose restart coordinator`. The coordinator's pending intent remains in `coordinator_data`; recovery continues to retry.
-4. Restore the shard with `docker compose start shard-2`. Inspect recovery using `docker compose logs --tail 100 coordinator` and health using `Invoke-RestMethod http://localhost:8000/admin/shards`.
+4. Restore the shard with `docker compose start shard-2`. Inspect recovery using `docker compose logs --tail 100 coordinator` and health using `Invoke-RestMethod http://localhost:8000/admin/shards -Headers @{ 'X-Admin-Token' = $env:ADMIN_TOKEN }`.
 5. Wait for the browser WebSocket to reconnect. The recovered operation publishes a refreshed state to connected clients. Clicking Clear again in the original page retries with the same ID; a repeated completed request does not clear a later draw.
 
 `docker compose restart shard-2` also safely restarts the shard while retaining its volume. `docker compose down` removes containers but preserves named data volumes. Do not use `docker compose down -v` for routine cleanup; it deletes those volumes and their databases.
@@ -175,7 +181,7 @@ The coordinator is published on host port 8000:
 - Canvas: <http://localhost:8000/>
 - FastAPI docs: <http://localhost:8000/docs>
 - Coordinator health: <http://localhost:8000/health>
-- Live shard health overview: <http://localhost:8000/admin/shards>
+- Admin shard health dashboard: <http://localhost:8000/admin/fault-demo>
 
 The `.env` file sets `SHARD_URLS` and `SHARD_IDS`. The coordinator uses entries such as `shard-1=http://shard-1:8001`; Docker DNS resolves those service names inside `canvas-net`. `SHARD_IDS` defines the active route set. Shard ports are not published to Windows.
 
@@ -251,7 +257,7 @@ One `asyncio.Lock` covers coordinator state reads, shard operations, cache updat
 
 ### Coordinator to shards and SQLite
 
-Compose places all four services on `canvas-net`. The coordinator checks configured URLs such as `http://shard-1:8001/health`; each shard checks its own SQLite connection and returns its configured ID and service version. `/admin/shards` makes the probes concurrently with short timeouts and returns per-shard health, including unavailable nodes.
+Compose places all four services on `canvas-net`. The coordinator checks configured URLs such as `http://shard-1:8001/health`; each shard checks its own SQLite connection and returns its configured ID and service version. Authenticated `/admin/shards` makes the probes concurrently with short timeouts and returns per-shard health, including unavailable nodes. `/health` remains available without admin authentication for coordinator health checks.
 
 Each shard has `infrastructure_records`, `pixels`, `tile_ownership`, `pixel_operations`, `clear_operations`, and `tile_snapshots` tables in its own `/data/shard.sqlite3`. `POST /pixels` validates the tile's current local epoch before committing the pixel and ordered draw log; `POST /undo` appends a conditional Undo event; Clear `prepare`, `commit`, and `finalize` routes persist participant work and ordered history. Snapshot restore replays later draw, Clear, and Undo events. `DELETE /pixels?user_id=...` remains a legacy one-shard endpoint and bypasses coordinator Clear recovery. `shard1_data`, `shard2_data`, and `shard3_data` are separate Docker-managed named volumes mounted at `/data`; the shard's current records, snapshots, and operation tables survive process restarts while those volumes remain intact.
 
@@ -310,7 +316,7 @@ Each shard has `infrastructure_records`, `pixels`, `tile_ownership`, `pixel_oper
 
 **`coordinator_health()` — `GET /health`** takes no arguments and returns a small coordinator status object. It has no state mutation or shard dependency; Docker uses it for the coordinator's container health check.
 
-**`shard_health_overview()` — `GET /admin/shards`** takes no arguments and returns `{"shards": [...]}`. It gathers `inspect_shard` calls concurrently for each configured target. Each shard's failures are isolated in its own result. Bad `SHARD_URLS` syntax is not caught here and causes a server error, so keep the environment value valid.
+**`shard_health_overview()` — `GET /admin/shards`** requires the configured `X-Admin-Token` and returns `{"shards": [...]}`. It gathers `inspect_shard` calls concurrently for each configured target. Each shard's failures are isolated in its own result. Bad `SHARD_URLS` syntax is not caught here and causes a server error, so keep the environment value valid.
 
 **`home(request)` — `GET /`** reads the request cookie, calls `session_for`, serves the adjacent `index.html`, and sets `canvas_session` with `httponly=True` and `samesite="lax"`. It returns a `FileResponse`; it creates a session only when needed. The cookie is not Secure in this local HTTP setup.
 
@@ -322,7 +328,7 @@ Each shard has `infrastructure_records`, `pixels`, `tile_ownership`, `pixel_oper
 
 **`websocket_endpoint(websocket)` route `WS /ws` reads and validates the registered cookie, accepts the socket, then under `canvas_lock` reads pixels and tile positions, registers the socket, and sends a `state` snapshot before later mutations can proceed. A shard read failure closes with code 1011. It waits for client messages only to keep the socket open; draw commands use HTTP. Disconnects and errors are cleaned up in `finally`. Together with event cursors, this closes the snapshot-to-live-update gap in the single coordinator process.
 
-**`undo_last_draw(request, x_operation_id)` route `POST /undo`** counts a durable attempt per session, with a limit of ten and idempotent retry IDs. It selects that session's latest draw, retries any pending shard write by operation ID, and asks the current tile owner to restore the recorded previous pixel only if owner/color still match. A newer overwrite becomes a sequenced skipped event. Successful and skipped outcomes are kept in the tile log and broadcast with their sequence position.
+**`undo_last_draw(request, x_operation_id)` route `POST /undo`** selects that session's newest eligible logical action from a durable rolling stack capped at ten. A retry with the same request ID returns the original result. Draw Undo asks the current tile owner to restore the recorded previous pixel only if owner/color still match. Clear Undo asks each current tile owner to restore only coordinates untouched after the Clear sequence and still empty. New Undoable actions evict the oldest eligible action when necessary; the durable operation log is never deleted. `GET /undo/state` returns the authoritative count for the current session.
 
 **`get_canvas_hash()` route `GET /hash`** reloads authoritative pixels from all current shard owners and hashes visible colors using the documented canonical serialization. It returns the SHA-256 algorithm, format description, occupied pixel count, and digest; owner metadata is excluded.
 
@@ -454,7 +460,7 @@ Its fake socket's **`send_json(message)`** appends each event and pauses after t
 
 **`test_undo_restores_prior_owner_when_current_user_undoes_overwrite()`** confirms Bob's eligible undo restores Alice's prior color and ownership.
 
-**`test_undo_attempt_limit_is_ten_per_session()`** submits ten distinct attempts and expects HTTP 429 on the eleventh.
+**Rolling Undo tests** cover empty history, ten-action capacity, oldest-entry eviction, consumption followed by new draws, duplicate request IDs, session isolation, refresh/restart persistence, skipped overwrites, Clear as one logical entry, partial multi-shard retry, and Clear Undo replay after restart.
 
 **`test_undo_action_survives_coordinator_restart()`** reuses the durable browser session after process-local state is cleared and checks the saved draw can still be undone.
 
@@ -488,7 +494,7 @@ The test functions return no value; they use temporary SQLite files or a TestCli
 
 **`test_shard_commits_and_clears_pixels_for_tiles_it_owns()`** writes tile-00-01 through shard-2, overwrites Alice's row with Bob's color/owner, confirms Alice's delete finds nothing, then confirms Bob's delete removes the coordinate. This uses local TestClient and SQLite, not a container.
 
-**`test_coordinator_reports_live_shard_checks_and_unavailable_shards(monkeypatch)`** sets three service URLs and replaces `inspect_shard` with an async fake for this unit test. It verifies one unavailable result does not fail `/admin/shards`. It does **not** demonstrate Docker DNS.
+**`test_coordinator_reports_live_shard_checks_and_unavailable_shards(monkeypatch)`** sets three service URLs and replaces `inspect_shard` with an async fake for this unit test. It verifies `/admin/shards` rejects missing and incorrect admin tokens, accepts the correct token, and isolates one unavailable shard. It does **not** demonstrate Docker DNS.
 
 Its nested **`fake_inspect(shard_id, url)`** returns a healthy result for shard one and three and a timeout-style unavailable result for shard two. It accepts the same identifiers as the production probe and has no network effects.
 
@@ -569,7 +575,7 @@ The row should show `(25,0)`, `tile-00-01`, `#ABCDEF`, and the session owner. Th
 With Compose running, use a browser or PowerShell:
 
 ```powershell
-Invoke-RestMethod http://localhost:8000/admin/shards | ConvertTo-Json -Depth 5
+Invoke-RestMethod http://localhost:8000/admin/shards -Headers @{ 'X-Admin-Token' = $env:ADMIN_TOKEN } | ConvertTo-Json -Depth 5
 docker compose ps
 ```
 
@@ -600,11 +606,12 @@ Use the PowerShell write/restart/read commands in the [README verification secti
 | Coordinator and three independently configured shard containers | Compose/Dockerfiles are written. Actual startup has not been verified in this environment when Docker is unavailable. |
 | Shard health/info, infrastructure records, and routed pixel API | Implemented in source and covered by local app tests. Live Docker behavior is covered by an opt-in test that must be run against containers. |
 | Separate named volumes and persistence across restart | Configured; persistence is not considered proven until the real-container test passes. |
-| Tile mapping/routing and only-assigned-tile storage | Stage 3A implemented; deterministic modulo routing and shard-side ownership checks are locally tested. Live Docker routing remains unverified. |
+| Tile mapping/routing and only-assigned-tile storage | Stage 3A implemented; deterministic modulo routing and shard-side ownership checks are locally tested. Previous runtime verification also exercised the normal Compose stack. |
 | Mutable ownership records, epochs, stale-epoch rejection, per-tile positions, draw/Clear operation IDs and deduplication | Implemented for tile-owned drawing and migration. Clear records use the same per-tile sequences as draws; a coordinator completion marker prevents migration replay while a Clear is partially finalized. |
-| Live tile migration, migration recovery, shard crash recovery | Implemented with a brief fenced cutover and durable transfer retry; Docker runtime verification depends on Docker availability. |
-| Per-tile durable checkpoints, replay, visible-canvas hash, and user-aware Undo | Implemented locally. Undo is limited to ten attempts per session and preserves a newer overwrite by another user. Hash excludes ownership and is placement-independent. Live Docker/browser verification is still pending. |
-| Chronological whole-canvas timelapse/reference frames and public whole-canvas replay | Not implemented. Per-tile sequence numbers cannot order updates across unrelated tiles; an exact timelapse needs a durable coordinator commit journal. Final-state reconstruction and hash verification are supported without that global order. |
+| Live tile migration, migration recovery, shard crash recovery | Implemented with a brief fenced cutover and durable transfer retry. Previous runtime verification reported migration to shard-4 at epoch 2, 24 operations committed during migration, stale epoch-1 rejection, and shard-4 restart persistence; isolated recovery tests were also reported passing. |
+| Per-tile durable checkpoints, replay, visible-canvas hash, and user-aware Undo | Implemented locally. Each session has at most ten recent undoable actions, including Clear; oldest eligible entries are evicted and newer writes are preserved. Hash excludes ownership and is placement-independent. Live Docker/browser verification is still pending. |
+| Global history, coordinated whole-canvas checkpoints, replay/hash verification, and restore barrier | Implemented in coordinator code through `GET /admin/history`, `POST /admin/checkpoints`, `POST /admin/history/verify`, and `POST /admin/checkpoints/restore`. Each event retains its independent per-tile cursor; replay uses coordinator commit positions and never infers global order from tile sequences. In-process coverage passes in the current Python run (98 passed, 1 skipped, 6 integration/browser tests deselected); live Docker verification remains outstanding. |
+| Browser timelapse/reference-frame UI and public hosting | The local timelapse page and global-frame API are implemented; in-process tests cover frame ordering and page delivery. A previous browser run reported 6 tests passed; it was not rerun in this audit. Public hosting is not deployed. |
 | Multiple coordinator replicas or cross-process WebSocket broadcast | Not implemented. The coordinator is a single point of failure. |
 
 ## Documentation maintenance rules for future phases

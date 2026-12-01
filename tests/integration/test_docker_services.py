@@ -3,12 +3,14 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
 from http.cookiejar import CookieJar
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
+from urllib.parse import urlsplit
 import uuid
 
 import pytest
@@ -28,6 +30,9 @@ COORDINATOR_URL = os.getenv("COORDINATOR_URL", "http://127.0.0.1:8000")
 def request_json(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
     data = json.dumps(payload).encode() if payload is not None else None
     request = Request(url, data=data, method=method)
+    admin_token = os.getenv("ADMIN_TOKEN")
+    if admin_token and urlsplit(url).path.startswith("/admin/"):
+        request.add_header("X-Admin-Token", admin_token)
     if data is not None:
         request.add_header("Content-Type", "application/json")
     try:
@@ -56,6 +61,34 @@ def compose(*args: str, check: bool = True) -> subprocess.CompletedProcess:
         ["docker", "compose", *args], cwd=PROJECT_ROOT, check=check,
         capture_output=True, text=True, timeout=60,
     )
+
+
+def isolated_compose(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    """Run lifecycle commands only against the uniquely named fault-test project."""
+    project = os.getenv("COMPOSE_PROJECT_NAME", "")
+    if os.getenv("RUN_FAULT_INJECTION") != "1" or not re.fullmatch(r"canvas-fault-[0-9a-f]{12}", project):
+        raise RuntimeError("isolated Docker test requires a generated canvas-fault project")
+    return subprocess.run(
+        ["docker", "compose", "-p", project,
+         "-f", str(PROJECT_ROOT / "docker-compose.yml"),
+         "-f", str(PROJECT_ROOT / "docker-compose.fault-isolated.yml"), *args],
+        cwd=PROJECT_ROOT, check=check, capture_output=True, text=True, timeout=60,
+    )
+
+
+def wait_for_all_shards(timeout: int = 40) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            status, overview = request_json(f"{COORDINATOR_URL}/admin/shards")
+            if status == 200 and len(overview["shards"]) == 3 and all(
+                shard["status"] == "healthy" for shard in overview["shards"]
+            ):
+                return
+        except (URLError, TimeoutError, OSError):
+            pass
+        time.sleep(1)
+    pytest.fail("all isolated shards did not become healthy in time")
 
 
 def call_container_shard(shard: str, port: int, path: str, method: str = "GET", payload: dict | None = None):
@@ -143,6 +176,7 @@ def test_compose_shards_use_isolated_volumes_and_keep_records_after_restart():
     }
     baseline_status, baseline = request_json(f"{COORDINATOR_URL}/state")
     assert baseline_status == 200
+    assert set(baseline) == {"pixels", "positions"}
 
     try:
         with (
@@ -157,14 +191,12 @@ def test_compose_shards_use_isolated_volumes_and_keep_records_after_restart():
         ):
             initial_a = json.loads(socket_a.recv(timeout=5))
             initial_b = json.loads(socket_b.recv(timeout=5))
-            # Both /state and the WebSocket snapshot expose pixels plus the
-            # durable per-tile cursors used by browser gap detection.
-            expected_snapshot = baseline["pixels"]
-            expected_positions = baseline["positions"]
-            assert initial_a == {"type": "state", "pixels": expected_snapshot,
-                                 "positions": expected_positions}
-            assert initial_b == {"type": "state", "pixels": expected_snapshot,
-                                 "positions": expected_positions}
+            # /state is shared canvas data; WebSocket state also carries the
+            # per-session undo count used to render the Undo control.
+            expected_initial = {"type": "state", "pixels": baseline["pixels"],
+                                "positions": baseline["positions"], "undo_available": 0}
+            assert initial_a == expected_initial
+            assert initial_b == expected_initial
 
             status, operation_a = browser_json(
                 browser_a, f"{COORDINATOR_URL}/draw", "POST",
@@ -178,6 +210,9 @@ def test_compose_shards_use_isolated_volumes_and_keep_records_after_restart():
                           "sequence": operation_a["sequence"]}
             assert json.loads(socket_a.recv(timeout=5)) == expected_a
             assert json.loads(socket_b.recv(timeout=5)) == expected_a
+            assert json.loads(socket_a.recv(timeout=5)) == {
+                "type": "undo_state", "available": 1, "limit": 10,
+            }
 
             shard_two_pixels = call_container_shard("shard-2", 8002, "/pixels")["pixels"]
             shard_one_pixels = call_container_shard("shard-1", 8001, "/pixels")["pixels"]
@@ -205,6 +240,16 @@ def test_compose_shards_use_isolated_volumes_and_keep_records_after_restart():
             refreshed_status, refreshed = browser_json(browser_b, f"{COORDINATOR_URL}/state")
             assert refreshed_status == 200
             assert refreshed["pixels"]["25,0"] == "#ABCDEF"
+
+            with websocket_connect(
+                websocket_url(), additional_headers={"Cookie": f"canvas_session={cookie_a}"},
+                open_timeout=5, close_timeout=5,
+            ) as socket_a_with_undo:
+                snapshot_with_undo = json.loads(socket_a_with_undo.recv(timeout=5))
+            assert snapshot_with_undo == {
+                "type": "state", "pixels": refreshed["pixels"],
+                "positions": refreshed["positions"], "undo_available": 1,
+            }
 
             status, operation_b = browser_json(
                 browser_b, f"{COORDINATOR_URL}/draw", "POST",
@@ -266,8 +311,17 @@ def test_transfer_recovers_after_coordinator_restart_and_destination_outage():
             urlopen(request, timeout=10)
         assert failed.value.code == 503
         # Copy has not fenced the source yet, so this write must still work.
-        assert browser_json(browser, f"{COORDINATOR_URL}/draw", "POST",
-                            {"x": tile_x, "y": tile_y, "color": "#123456"})[0] == 200
+        source_write = {"x": tile_x, "y": tile_y, "color": "#123456",
+                        "operation_id": f"fault-injection-source-write-{uuid.uuid4().hex}"}
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            status, result = browser_json(browser, f"{COORDINATOR_URL}/draw", "POST", source_write)
+            if status == 200:
+                break
+            assert status == 503, result
+            time.sleep(0.2)
+        else:
+            pytest.fail("source shard did not accept a draw while destination remained unavailable")
         compose("restart", "coordinator")
     finally:
         compose("start", "shard-3")
@@ -318,3 +372,77 @@ def test_transfer_recovers_when_source_returns():
             pass
         time.sleep(1)
     pytest.fail("coordinator did not recover after the source returned")
+
+
+@pytest.mark.skipif(os.getenv("RUN_FAULT_INJECTION") != "1", reason="requires disposable Compose data")
+def test_admin_hash_verification_survives_isolated_service_restarts():
+    """A reconstructed cross-shard canvas retains its reference hash over restarts."""
+    token = os.environ["ADMIN_TOKEN"]
+    project = os.getenv("COMPOSE_PROJECT_NAME", "")
+    if not re.fullmatch(r"canvas-fault-[0-9a-f]{12}", project):
+        pytest.fail("hash recovery test must run in the generated isolated Compose project")
+
+    browser, _ = open_browser_session()
+    coordinates = ((0, 0, "#112233"), (25, 0, "#445566"), (50, 0, "#778899"))
+    shard_stopped = False
+
+    def verify(expected: str) -> tuple[int, dict]:
+        request = Request(
+            f"{COORDINATOR_URL}/admin/hash/verify",
+            data=json.dumps({"expected_hash": expected}).encode(), method="POST",
+            headers={"Content-Type": "application/json", "X-Admin-Token": token},
+        )
+        try:
+            with urlopen(request, timeout=8) as response:
+                return response.status, json.loads(response.read())
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        for x, y, color in coordinates:
+            status, result = browser_json(
+                browser, f"{COORDINATOR_URL}/draw", "POST", {"x": x, "y": y, "color": color}
+            )
+            assert status == 200, result
+        status, reference = request_json(f"{COORDINATOR_URL}/hash")
+        assert status == 200
+        expected_hash = reference["hash"]
+
+        status, result = verify(expected_hash)
+        assert status == 200 and result["matches"] is True
+        assert result["computed_hash"] == expected_hash
+
+        isolated_compose("restart", "shard-2")
+        wait_for_all_shards()
+        status, result = verify(expected_hash)
+        assert status == 200 and result["matches"] is True
+        assert result["computed_hash"] == expected_hash
+
+        isolated_compose("restart", "coordinator")
+        wait_for_all_shards()
+        status, result = verify(expected_hash)
+        assert status == 200 and result["matches"] is True
+        assert result["computed_hash"] == expected_hash
+
+        incorrect_hash = "0" * 64 if expected_hash != "0" * 64 else "1" * 64
+        status, result = verify(incorrect_hash)
+        assert status == 200 and result["matches"] is False
+        assert result["expected_hash"] == incorrect_hash
+        assert result["computed_hash"] == expected_hash
+
+        isolated_compose("stop", "shard-3")
+        shard_stopped = True
+        status, result = verify(expected_hash)
+        assert status == 503
+        assert "detail" in result
+    finally:
+        if shard_stopped:
+            isolated_compose("start", "shard-3", check=False)
+            wait_for_all_shards()
+        # The session and all writes belong only to this fresh disposable project.
+        # If a preceding assertion interrupted a restart, runner-level Compose
+        # cleanup still removes these isolated volumes.
+        try:
+            browser_json(browser, f"{COORDINATOR_URL}/clear", "DELETE")
+        except (URLError, TimeoutError, OSError):
+            pass

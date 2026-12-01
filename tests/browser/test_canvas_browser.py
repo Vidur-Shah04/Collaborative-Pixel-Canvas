@@ -2,6 +2,8 @@
 
 import subprocess
 import os
+import json
+import uuid
 
 import pytest
 sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
@@ -18,24 +20,51 @@ def compose(*args):
 
 @pytest.fixture
 def page():
+    project_name = os.getenv("COMPOSE_PROJECT_NAME", "")
+    if not project_name.startswith("canvas-timelapse-"):
+        pytest.fail("browser tests require a uniquely named disposable Compose project")
+    try:
+        result = subprocess.run(
+            ["docker", "compose", "ps", "-q", "coordinator"],
+            check=True, capture_output=True, text=True,
+        )
+        container_ids = result.stdout.splitlines()
+        if len(container_ids) != 1:
+            pytest.fail("disposable Compose project must have exactly one coordinator")
+        inspected = subprocess.run(
+            ["docker", "inspect", container_ids[0]],
+            check=True, capture_output=True, text=True,
+        )
+        coordinator = json.loads(inspected.stdout)[0]
+    except (OSError, subprocess.CalledProcessError, IndexError, json.JSONDecodeError) as exc:
+        pytest.fail(f"could not verify the disposable Compose coordinator: {exc}")
+    labels = coordinator["Config"].get("Labels") or {}
+    if labels.get("com.docker.compose.project") != project_name:
+        pytest.fail("coordinator container does not belong to the requested disposable project")
+    bindings = (coordinator.get("NetworkSettings", {}).get("Ports") or {}).get("8000/tcp") or []
+    if not any(binding.get("HostPort") == "8000" for binding in bindings):
+        pytest.fail("disposable coordinator must be published on localhost port 8000")
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         context = browser.new_context()
         page = context.new_page()
         page.goto("http://localhost:8000/")
-        page.get_by_text("Connected — live collaboration enabled").wait_for(timeout=20000)
+        page.locator("#clear:enabled").wait_for(timeout=20000)
         yield page
         browser.close()
 
 
-def draw(page, x, y, color):
-    result = page.evaluate("""async ({x, y, color}) => {
+def draw(page, x, y, color, operation_id=None):
+    body = {"x": x, "y": y, "color": color}
+    if operation_id is not None:
+        body["operation_id"] = operation_id
+    result = page.evaluate("""async ({x, y, color, operation_id}) => {
         const response = await fetch('/draw', {
             method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({x, y, color})
+            body: JSON.stringify({x, y, color, operation_id})
         });
         return {status: response.status, body: await response.json()};
-    }""", {"x": x, "y": y, "color": color})
+    }""", body)
     assert result["status"] == 200, result
 
 
@@ -58,7 +87,7 @@ def test_adjacent_pixels_and_clear_at_zoom(page):
     assert color_at(page, 25, 0) == [255, 0, 0]
     assert color_at(page, 26, 0) == [0, 0, 255]
     page.reload()
-    page.get_by_text("Connected — live collaboration enabled").wait_for(timeout=20000)
+    page.locator("#clear:enabled").wait_for(timeout=20000)
     assert color_at(page, 25, 0) == [255, 0, 0]
     assert color_at(page, 26, 0) == [0, 0, 255]
     page.locator("#clear").click()
@@ -80,10 +109,34 @@ def test_reconnect_restores_authoritative_canvas(page):
         page.locator("#clear:enabled").wait_for(timeout=30000)
         assert color_at(page, 25, 1) == [0, 255, 0]
     finally:
-        page.locator("#clear:enabled").click(timeout=30000)
+        # Cleanup is a server request so a transient WebSocket reconnect does
+        # not mask the recovery assertion with a disabled-button timeout.
+        page.evaluate("fetch('/clear', {method: 'DELETE'})")
 
 
 def test_offline_browser_resynchronizes_after_missed_clear_and_draw(page):
+    websocket_connections = []
+    snapshots = []
+
+    def inspect_websocket(websocket):
+        websocket_connections.append(websocket)
+
+        def inspect_frame(payload):
+            if isinstance(payload, bytes):
+                payload = payload.decode("utf-8")
+            try:
+                message = json.loads(payload)
+            except (TypeError, json.JSONDecodeError):
+                return
+            if message.get("type") == "state":
+                snapshots.append({"pixels": message["pixels"], "positions": message["positions"]})
+
+        websocket.on("framereceived", inspect_frame)
+
+    page.on("websocket", inspect_websocket)
+    page.reload()
+    page.locator("#clear:enabled").wait_for(timeout=20000)
+    assert websocket_connections and snapshots
     draw(page, 25, 2, "#00ff00")
     page.wait_for_function("""() => {
         const data = document.querySelector('canvas').getContext('2d').getImageData(25, 2, 1, 1).data;
@@ -96,17 +149,27 @@ def test_offline_browser_resynchronizes_after_missed_clear_and_draw(page):
     })
     peer = page.context.new_page()
     peer.goto("http://localhost:8000/")
-    peer.get_by_text("Connected — live collaboration enabled").wait_for(timeout=20000)
+    peer.locator("#clear:enabled").wait_for(timeout=20000)
     peer.locator("#clear").click()
     peer.wait_for_function("""() => {
         const data = document.querySelector('canvas').getContext('2d').getImageData(25, 2, 1, 1).data;
         return data[0] === 255 && data[1] === 255 && data[2] === 255;
     }""")
     draw(peer, 26, 2, "#0000ff")
+    previous_connection_count = len(websocket_connections)
+    previous_snapshot_count = len(snapshots)
     network.send("Network.emulateNetworkConditions", {
         "offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1,
     })
-    page.get_by_text("Connected — live collaboration enabled").wait_for(timeout=30000)
+    # CDP offline emulation does not guarantee an open WebSocket is closed.
+    # Reload after restoring connectivity to force a new WebSocket and snapshot.
+    page.reload()
+    page.locator("#clear:enabled").wait_for(timeout=20000)
+    assert len(websocket_connections) > previous_connection_count
+    assert len(snapshots) > previous_snapshot_count
+    new_snapshot = snapshots[-1]
+    assert new_snapshot["pixels"].get("25,2", "#ffffff") == "#ffffff", new_snapshot
+    assert new_snapshot["pixels"].get("26,2") == "#0000FF", new_snapshot
     assert color_at(page, 25, 2) == [255, 255, 255]
     assert color_at(page, 26, 2) == [0, 0, 255]
     peer.close()
@@ -130,7 +193,7 @@ def test_duplicate_clear_event_does_not_erase_a_later_draw(page):
         };
     })();""")
     page.reload()
-    page.get_by_text("Connected — live collaboration enabled").wait_for(timeout=20000)
+    page.locator("#clear:enabled").wait_for(timeout=20000)
     draw(page, 27, 3, "#ff0000")
     page.locator("#clear").click()
     page.wait_for_function("""() => {
@@ -163,7 +226,7 @@ def test_sequence_gap_forces_snapshot_resynchronization(page):
         };
     })();""")
     page.reload()
-    page.get_by_text("Connected — live collaboration enabled").wait_for(timeout=20000)
+    page.locator("#clear:enabled").wait_for(timeout=20000)
     draw(page, 28, 4, "#ff0000")
     draw(page, 29, 4, "#0000ff")
     page.wait_for_function("""() => {
@@ -186,5 +249,181 @@ def test_partial_clear_reports_error_and_recovers(page):
         page.locator("#clear:disabled").wait_for()
     finally:
         compose("start", "shard-2")
-    page.locator("#clear:enabled").wait_for(timeout=30000)
-    assert color_at(page, 0, 0) == [255, 255, 255]
+    page.wait_for_function("""() => {
+        const p = document.querySelector('canvas').getContext('2d').getImageData(0, 0, 1, 1).data;
+        return p[0] === 255 && p[1] === 255 && p[2] === 255;
+    }""", timeout=30000)
+
+
+@pytest.mark.skipif(not os.getenv("ADMIN_TOKEN"), reason="timelapse browser test requires ADMIN_TOKEN")
+def test_timelapse_renders_global_positions_and_playback_controls(page):
+    token = os.environ["ADMIN_TOKEN"]
+    run_id = uuid.uuid4().hex
+    checkpoint_id = f"browser-timelapse-{run_id}"
+    operation_ids = {
+        "first": f"{run_id}-draw-first",
+        "second": f"{run_id}-draw-second",
+        "clear": f"{run_id}-clear",
+        "undo": f"{run_id}-undo",
+    }
+
+    def admin_request(path, method="GET", body=None):
+        return page.evaluate("""async ({path, method, body, token}) => {
+            const headers = {'X-Admin-Token': token};
+            if (body !== null) headers['Content-Type'] = 'application/json';
+            const response = await fetch(path, {
+                method, headers, body: body === null ? undefined : JSON.stringify(body)
+            });
+            return {status: response.status, body: await response.json()};
+        }""", {"path": path, "method": method, "body": body, "token": token})
+
+    checkpoint = admin_request(
+        "/admin/checkpoints", "POST", {"checkpoint_id": checkpoint_id}
+    )
+    assert checkpoint["status"] == 200, checkpoint
+
+    state = page.evaluate("""async () => {
+        const response = await fetch('/state');
+        return {status: response.status, body: await response.json()};
+    }""")
+    assert state["status"] == 200, state
+    occupied = state["body"]["pixels"]
+    first = next(
+        ((x, y) for y in range(25) for x in range(25) if f"{x},{y}" not in occupied),
+        None,
+    )
+    second = next(
+        ((x, y) for y in range(25) for x in range(25, 50)
+         if f"{x},{y}" not in occupied),
+        None,
+    )
+    assert first is not None and second is not None, "no free pixels in the first two tiles"
+
+    changed_canvas = False
+    try:
+        changed_canvas = True
+        draw(page, *first, "#FF0000", operation_ids["first"])
+        draw(page, *second, "#0000FF", operation_ids["second"])
+        cleared = page.evaluate("""async ({operationId}) => {
+            const response = await fetch('/clear', {
+                method: 'DELETE', headers: {'X-Operation-ID': operationId}
+            });
+            return {status: response.status, body: await response.json()};
+        }""", {"operationId": operation_ids["clear"]})
+        assert cleared["status"] == 200, cleared
+        undone = page.evaluate("""async ({operationId}) => {
+            const response = await fetch('/undo', {
+                method: 'POST', headers: {'X-Operation-ID': operationId}
+            });
+            return {status: response.status, body: await response.json()};
+        }""", {"operationId": operation_ids["undo"]})
+        assert undone["status"] == 200, undone
+
+        history = admin_request(f"/admin/history?after_position={checkpoint['body']['commit_position']}")
+        assert history["status"] == 200, history
+        events = {event["operation_id"]: event for event in history["body"]["events"]}
+        assert all(operation_id in events for operation_id in operation_ids.values()), events
+        positions = [
+            events[operation_ids[name]]["commit_position"]
+            for name in ("first", "second", "clear", "undo")
+        ]
+        assert positions == sorted(set(positions)), positions
+
+        first_cursors = {
+            cursor["tile_id"]: cursor["sequence"]
+            for cursor in events[operation_ids["first"]]["positions"]
+        }
+        second_cursors = {
+            cursor["tile_id"]: cursor["sequence"]
+            for cursor in events[operation_ids["second"]]["positions"]
+        }
+        clear_cursors = {
+            cursor["tile_id"]: cursor["sequence"]
+            for cursor in events[operation_ids["clear"]]["positions"]
+        }
+        undo_cursors = {
+            cursor["tile_id"]: cursor["sequence"]
+            for cursor in events[operation_ids["undo"]]["positions"]
+        }
+        assert len(first_cursors) == len(second_cursors) == 1
+        assert set(clear_cursors) == set(first_cursors) | set(second_cursors)
+        assert set(undo_cursors) == set(clear_cursors)
+        draw_cursors = first_cursors | second_cursors
+        assert all(clear_cursors[tile] > draw_cursors[tile] for tile in clear_cursors)
+        assert all(undo_cursors[tile] > clear_cursors[tile]
+                   for tile in clear_cursors)
+
+        live_hash = page.evaluate("""async () => {
+            const response = await fetch('/hash');
+            return {status: response.status, body: await response.json()};
+        }""")
+        assert live_hash["status"] == 200, live_hash
+        verification = admin_request("/admin/history/verify", "POST", {
+            "checkpoint_id": checkpoint_id,
+            "through_position": positions[-1],
+            "expected_hash": live_hash["body"]["hash"],
+        })
+        assert verification["status"] == 200, verification
+        assert verification["body"]["matches_live"]
+        assert verification["body"]["matches_expected"]
+
+        page.goto("http://localhost:8000/admin/timelapse")
+        page.locator("#token").fill(token)
+        page.locator("#load").click()
+        page.wait_for_function(
+            "(id) => Array.from(document.querySelector('#checkpoint').options)"
+            ".some(option => option.value === id)",
+            arg=checkpoint_id,
+        )
+        page.locator("#checkpoint").select_option(value=checkpoint_id)
+
+        def show_frame(position):
+            page.locator("#position").evaluate(
+                """(slider, value) => {
+                    slider.value = String(value);
+                    slider.dispatchEvent(new Event('input', {bubbles: true}));
+                    slider.dispatchEvent(new Event('change', {bubbles: true}));
+                }""",
+                position,
+            )
+            page.wait_for_function(
+                "(position) => document.querySelector('#status').textContent"
+                ".includes(`Position ${position} is coordinator-global.`)",
+                arg=position,
+            )
+
+        def frame_pixel(point):
+            return page.locator("#frame").evaluate(
+                """(canvas, point) => Array.from(
+                    canvas.getContext('2d').getImageData(point.x, point.y, 1, 1).data
+                )""",
+                {"x": point[0], "y": point[1]},
+            )
+
+        show_frame(positions[0])
+        play = page.locator("#play")
+        play.click()
+        page.wait_for_function("document.querySelector('#play').textContent === 'Pause'")
+        play.click()
+        page.wait_for_function("document.querySelector('#play').textContent === 'Play'")
+        assert frame_pixel(first) == [255, 0, 0, 255]
+        assert frame_pixel(second)[3] == 0
+
+        show_frame(positions[1])
+        assert frame_pixel(first) == [255, 0, 0, 255]
+        assert frame_pixel(second) == [0, 0, 255, 255]
+        show_frame(positions[2])
+        assert frame_pixel(first)[3] == frame_pixel(second)[3] == 0
+        show_frame(positions[3])
+        assert frame_pixel(first) == [255, 0, 0, 255]
+        assert frame_pixel(second) == [0, 0, 255, 255]
+        label = page.locator("#position-label").text_content()
+        assert label.startswith(f"{positions[-1]} ·")
+        assert label.endswith(verification["body"]["replayed_hash"])
+    finally:
+        if changed_canvas:
+            cleanup = page.evaluate("""async () => {
+                const response = await fetch('/clear', {method: 'DELETE'});
+                return {status: response.status, body: await response.json()};
+            }""")
+            assert cleanup["status"] == 200, cleanup

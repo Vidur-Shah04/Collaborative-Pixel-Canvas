@@ -1,0 +1,4 @@
+services:
+  coordinator:
+    ports: !override
+      - "127.0.0.1:${FAULT_TEST_PORT:-18080}:8000"

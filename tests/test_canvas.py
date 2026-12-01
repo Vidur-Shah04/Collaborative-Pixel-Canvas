@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 import time
+import uuid
 from contextlib import ExitStack
 
 from fastapi.testclient import TestClient
@@ -20,15 +21,41 @@ def reset_memory_state(monkeypatch, tmp_path):
     main.pixels.clear()
     main.sessions.clear()
     main.manager.active_connections.clear()
+    main.manager.connection_users.clear()
     main.canvas_lock = asyncio.Lock()
     shard_pixels = {shard_id: {} for shard_id in configured_shard_ids()}
     prepared_clears = {shard_id: {} for shard_id in configured_shard_ids()}
     tile_positions = {shard_id: {} for shard_id in configured_shard_ids()}
     draw_operations = {shard_id: {} for shard_id in configured_shard_ids()}
     undo_operations = {shard_id: {} for shard_id in configured_shard_ids()}
+    tile_snapshots = {shard_id: {} for shard_id in configured_shard_ids()}
 
     async def fake_request_shard(shard_id, method, path, *, params=None, body=None):
         records = shard_pixels[shard_id]
+        if path.startswith("/tiles/") and "/snapshots" in path:
+            parts = path.strip("/").split("/")
+            tile_id = parts[1]
+            if method == "POST" and parts == ["tiles", tile_id, "snapshots"]:
+                position = tile_positions[shard_id].setdefault(
+                    tile_id, {"epoch": 1, "sequence": 0})
+                snapshot_id = f"test-snapshot-{shard_id}-{tile_id}-{uuid.uuid4()}"
+                saved_pixels = [dict(row) for row in records.values()
+                                if row.get("tile_id") == tile_id]
+                snapshot = {"snapshot_id": snapshot_id, "tile_id": tile_id,
+                            "epoch": position["epoch"], "last_sequence": position["sequence"],
+                            "pixels": saved_pixels}
+                tile_snapshots[shard_id][snapshot_id] = snapshot
+                return {**snapshot, "pixel_count": len(saved_pixels)}
+            if method == "GET" and len(parts) == 3:
+                return {"tile_id": tile_id, "snapshots": [
+                    snapshot for snapshot in tile_snapshots[shard_id].values()
+                    if snapshot["tile_id"] == tile_id
+                ]}
+            if method == "GET" and len(parts) == 4:
+                snapshot = tile_snapshots[shard_id].get(parts[3])
+                if snapshot is None:
+                    raise AssertionError(f"Unknown fake snapshot {parts[3]}")
+                return snapshot
         if path.startswith("/clear/"):
             operation_id, action = path.removeprefix("/clear/").split("/")
             if action == "prepare":
@@ -37,8 +64,13 @@ def reset_memory_state(monkeypatch, tmp_path):
                     {"x": row["x"], "y": row["y"]} for row in records.values()
                     if row["owner"] == params["user_id"]
                 ]
-                prepared_clears[shard_id][operation_id] = {"user_id": params["user_id"], "coordinates": coords}
-                return {"status": "prepared", "operation_id": operation_id, "coordinates": coords}
+                prior_pixels = previous["previous_pixels"] if previous is not None else [
+                    dict(row) for row in records.values() if row["owner"] == params["user_id"]
+                ]
+                prepared_clears[shard_id][operation_id] = {"user_id": params["user_id"],
+                    "coordinates": coords, "previous_pixels": prior_pixels}
+                return {"status": "prepared", "operation_id": operation_id,
+                        "coordinates": coords, "previous_pixels": prior_pixels}
             if action == "commit":
                 prepared = prepared_clears[shard_id][operation_id]
                 coords = prepared["coordinates"]
@@ -63,6 +95,29 @@ def reset_memory_state(monkeypatch, tmp_path):
                 prepared["positions"] = positions
                 return {"status": "finalized", "operation_id": operation_id, "positions": positions}
             raise AssertionError(f"Unexpected clear action: {action}")
+        if path.startswith("/tiles/") and path.endswith("/undo-clear"):
+            tile_id = path.split("/")[2]
+            op_key = body["operation_id"] + ":" + tile_id
+            if op_key in undo_operations[shard_id]:
+                return {**undo_operations[shard_id][op_key], "duplicate": True}
+            position = tile_positions[shard_id].setdefault(tile_id, {"epoch": body["epoch"], "sequence": 0})
+            restored = []
+            skipped = []
+            for point in body["pixels"]:
+                key = (point["x"], point["y"])
+                if key in records:
+                    skipped.append(point)
+                else:
+                    records[key] = {**point, "tile_id": tile_id}
+                    restored.append(point)
+            position["sequence"] += 1
+            result = {"status": "restored", "operation_id": body["operation_id"] + ":" + tile_id,
+                "clear_operation_id": body["clear_operation_id"], "tile_id": tile_id,
+                "epoch": position["epoch"], "sequence": position["sequence"],
+                "restored": len(restored), "skipped": len(skipped),
+                "restored_pixels": restored, "skipped_pixels": skipped}
+            undo_operations[shard_id][op_key] = result
+            return result
         if path == "/tiles/positions":
             return {"shard_id": shard_id, "positions": [
                 {"tile_id": tile_id, "epoch": value["epoch"], "last_sequence": value["sequence"]}
@@ -146,6 +201,74 @@ def test_different_sessions_draw_and_clear_only_their_current_pixels():
     assert alice.get("/state").json()["pixels"] == {}
 
 
+def test_global_journal_replays_draw_clear_and_clear_undo():
+    with TestClient(main.app) as client:
+        client.get("/")
+        draw = client.post("/draw", json={"x": 5, "y": 6, "color": "#ff0000",
+                                          "operation_id": "journal-draw"})
+        assert draw.status_code == 200
+        cleared = client.delete("/clear", headers={"X-Operation-ID": "journal-clear"})
+        assert cleared.status_code == 200
+        undone = client.post("/undo", headers={"X-Operation-ID": "journal-undo-clear"})
+        assert undone.status_code == 200
+        assert client.get("/state").json()["pixels"] == {"5,6": "#FF0000"}
+
+    with main.ownership_db() as connection:
+        checkpoint = connection.execute(
+            "SELECT manifest_json FROM coordinated_checkpoints WHERE status='completed' "
+            "ORDER BY commit_position LIMIT 1"
+        ).fetchone()
+        events = [json.loads(row["event_json"]) for row in connection.execute(
+            "SELECT event_json FROM global_operations WHERE status='committed' ORDER BY commit_position"
+        ).fetchall()]
+    replayed = main.replay_global_history(json.loads(checkpoint["manifest_json"]), events, 3)
+    assert replayed == {"5,6": "#FF0000"}
+    assert [event["commit_position"] for event in events] == [1, 2, 3]
+
+
+def test_timelapse_frames_follow_global_commit_positions(monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
+    client = TestClient(main.app)
+    client.get("/")
+    client.post("/draw", json={"x": 5, "y": 6, "color": "#ff0000",
+                                "operation_id": "timelapse-draw"})
+    client.delete("/clear", headers={"X-Operation-ID": "timelapse-clear"})
+    client.post("/undo", headers={"X-Operation-ID": "timelapse-undo"})
+    with main.ownership_db() as connection:
+        checkpoint = connection.execute(
+            "SELECT checkpoint_id FROM coordinated_checkpoints WHERE status='completed' "
+            "ORDER BY commit_position LIMIT 1"
+        ).fetchone()
+    headers = {"X-Admin-Token": "test-admin"}
+    after_draw = client.get(
+        f"/admin/checkpoints/{checkpoint['checkpoint_id']}/frame?through_position=1", headers=headers
+    )
+    after_clear = client.get(
+        f"/admin/checkpoints/{checkpoint['checkpoint_id']}/frame?through_position=2", headers=headers
+    )
+    after_undo = client.get(
+        f"/admin/checkpoints/{checkpoint['checkpoint_id']}/frame?through_position=3", headers=headers
+    )
+    assert after_draw.status_code == after_clear.status_code == after_undo.status_code == 200
+    assert after_draw.json()["colors"] == {"5,6": "#FF0000"}
+    assert after_clear.json()["colors"] == {}
+    assert after_undo.json()["colors"] == {"5,6": "#FF0000"}
+    assert after_undo.json()["through_position"] == 3
+    assert client.get(f"/admin/checkpoints/{checkpoint['checkpoint_id']}/frame").status_code == 403
+
+
+def test_demo_pages_are_served_without_exposing_an_admin_token():
+    client = TestClient(main.app)
+    timelapse = client.get("/admin/timelapse")
+    fault_demo = client.get("/admin/fault-demo")
+    assert timelapse.status_code == fault_demo.status_code == 200
+    assert "Global history player" in timelapse.text
+    assert "Fault and recovery demo" in fault_demo.text
+    assert "ADMIN_TOKEN" not in timelapse.text + fault_demo.text
+    assert "api('/admin/shards')" in fault_demo.text
+    assert "'X-Admin-Token':token.value" in fault_demo.text
+
+
 def test_coordinator_routes_each_draw_to_the_deterministic_tile_owner():
     client = TestClient(main.app)
     client.get("/")
@@ -161,6 +284,11 @@ def test_unavailable_owner_shard_is_not_replaced_by_another_shard(monkeypatch):
     client = TestClient(main.app)
     client.get("/")
     selected_shards = []
+
+    async def no_history_baseline():
+        return None
+
+    monkeypatch.setattr(main, "ensure_global_history_baseline", no_history_baseline)
 
     async def unavailable_owner(shard_id, method, path, *, params=None, body=None):
         selected_shards.append(shard_id)
@@ -269,6 +397,7 @@ def test_websocket_snapshot_and_broadcast_order_across_clear_and_draw():
     with client.websocket_connect("/ws") as socket:
         initial = socket.receive_json()
         assert initial["type"] == "state"
+        assert initial["undo_available"] == 1
         assert initial["pixels"] == {"1,2": "#123456"}
         assert initial["positions"]["tile-00-00"] == {"epoch": 1, "sequence": 1}
         client.delete("/clear")
@@ -277,9 +406,11 @@ def test_websocket_snapshot_and_broadcast_order_across_clear_and_draw():
         clear = socket.receive_json()
         assert clear["type"] == "clear" and clear["pixels"] == [[1, 2]]
         assert clear["positions"] == [{"tile_id": "tile-00-00", "epoch": 1, "sequence": 2}]
+        assert socket.receive_json() == {"type": "undo_state", "available": 2, "limit": 10}
         draw = socket.receive_json()
         assert draw == {"type": "draw", "x": 3, "y": 4, "color": "#ABCDEF",
                         "tile_id": "tile-00-00", "epoch": 1, "sequence": 3}
+        assert socket.receive_json() == {"type": "undo_state", "available": 3, "limit": 10}
 
 
 def test_disconnected_websocket_is_removed_from_connection_manager():
@@ -339,9 +470,10 @@ def test_draw_waits_until_websocket_initial_snapshot_is_sent():
 
         assert user_id == main.pixels["7,8"]["owner"]
         assert websocket.messages == [
-            {"type": "state", "pixels": {}, "positions": {}},
+            {"type": "state", "pixels": {}, "positions": {}, "undo_available": 0},
             {"type": "draw", "x": 7, "y": 8, "color": "#ABCDEF",
              "tile_id": "tile-00-00", "epoch": 1, "sequence": 1},
+            {"type": "undo_state", "available": 1, "limit": 10},
         ]
         assert main.manager.active_connections == []
 
@@ -401,7 +533,7 @@ def test_websocket_receives_state_and_committed_draw_update():
     client.get("/")
     with client.websocket_connect("/ws") as socket:
         first_state = socket.receive_json()
-        assert first_state == {"type": "state", "pixels": {}, "positions": {}}
+        assert first_state == {"type": "state", "pixels": {}, "positions": {}, "undo_available": 0}
         response = client.post("/draw", json={"x": 12, "y": 3, "color": "#abcdef"})
         assert response.status_code == 200
         assert socket.receive_json() == {
@@ -427,6 +559,57 @@ def test_hash_endpoint_reports_canonical_sha256_for_authoritative_canvas():
         "pixels": 1,
         "hash": main.canonical_canvas_hash({"25,0": "#ABCDEF"}),
     }
+
+
+def test_admin_hash_verification_matches_and_rejects_mismatch(monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
+    client = TestClient(main.app)
+    client.get("/")
+    client.post("/draw", json={"x": 25, "y": 0, "color": "#abcdef"})
+    expected = main.canonical_canvas_hash({"25,0": "#ABCDEF"})
+    matched = client.post("/admin/hash/verify", headers={"X-Admin-Token": "test-admin"},
+                          json={"expected_hash": expected.upper()})
+    assert matched.status_code == 200
+    assert matched.json() == {"algorithm": "sha256", "expected_hash": expected,
+                              "computed_hash": expected, "matches": True}
+    mismatch = client.post("/admin/hash/verify", headers={"X-Admin-Token": "test-admin"},
+                           json={"expected_hash": "0" * 64})
+    assert mismatch.status_code == 200
+    assert mismatch.json()["matches"] is False
+
+
+def test_admin_hash_verification_rejects_invalid_hash_and_missing_auth(monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
+    client = TestClient(main.app)
+    assert client.post("/admin/hash/verify", json={"expected_hash": "bad"}).status_code == 403
+    response = client.post("/admin/hash/verify", headers={"X-Admin-Token": "test-admin"},
+                           json={"expected_hash": "bad"})
+    assert response.status_code == 422
+
+
+def test_admin_hash_verification_fails_closed_and_does_not_mutate_history(monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
+    client = TestClient(main.app)
+    client.get("/")
+    client.post("/draw", json={"x": 1, "y": 1, "color": "#abcdef"})
+    before_pixels = dict(main.pixels)
+    with main.ownership_db() as connection:
+        before_history = connection.execute("SELECT operation_id, sequence FROM user_draw_actions ORDER BY operation_id").fetchall()
+    original = main.request_shard
+
+    async def unavailable(shard_id, method, path, **kwargs):
+        if shard_id == main.configured_shards()[0][0]:
+            raise main.ShardRequestError(shard_id, "unavailable")
+        return await original(shard_id, method, path, **kwargs)
+
+    monkeypatch.setattr(main, "request_shard", unavailable)
+    response = client.post("/admin/hash/verify", headers={"X-Admin-Token": "test-admin"},
+                           json={"expected_hash": "0" * 64})
+    assert response.status_code == 503
+    assert main.pixels == before_pixels
+    with main.ownership_db() as connection:
+        after_history = connection.execute("SELECT operation_id, sequence FROM user_draw_actions ORDER BY operation_id").fetchall()
+    assert [tuple(row) for row in after_history] == [tuple(row) for row in before_history]
 
 
 def test_undo_skips_pixel_overwritten_by_another_user():
@@ -456,14 +639,136 @@ def test_undo_restores_prior_owner_when_current_user_undoes_overwrite():
     assert main.pixels["7,8"]["owner"] == main.sessions[alice.cookies[main.SESSION_COOKIE]]
 
 
-def test_undo_attempt_limit_is_ten_per_session():
+def test_empty_undo_does_not_consume_a_lifetime_allowance():
     client = TestClient(main.app)
     client.get("/")
-    for number in range(1, 11):
+    for number in range(1, 13):
         result = client.post("/undo", headers={"X-Operation-ID": f"empty-undo-{number}"})
         assert result.status_code == 200
-        assert result.json()["attempts_used"] == number
-    assert client.post("/undo", headers={"X-Operation-ID": "empty-undo-11"}).status_code == 429
+        assert result.json()["status"] == "nothing_to_undo"
+    assert client.get("/undo/state").json() == {"available": 0, "limit": 10}
+
+
+def test_rolling_undo_stack_evicts_only_oldest_eligible_action():
+    client = TestClient(main.app)
+    client.get("/")
+    for x in range(11):
+        assert client.post("/draw", json={"x": x, "y": 20, "color": "#ff0000"}).status_code == 200
+    assert client.get("/undo/state").json() == {"available": 10, "limit": 10}
+    first = client.post("/undo", headers={"X-Operation-ID": "rolling-undo-oldest"}).json()
+    assert first["status"] == "undone"
+    assert main.pixels["0,20"]["color"] == "#FF0000"  # first action was evicted
+    assert "10,20" not in main.pixels  # newest action was undone
+
+
+def test_undo_consumption_then_new_draw_keeps_rolling_history_bounded():
+    client = TestClient(main.app)
+    client.get("/")
+    for x in range(10):
+        client.post("/draw", json={"x": x, "y": 21, "color": "#ff0000"})
+    for number in range(5):
+        assert client.post("/undo", headers={"X-Operation-ID": f"consume-{number}"}).json()["status"] == "undone"
+    assert client.get("/undo/state").json()["available"] == 5
+    for x in range(10, 14):
+        client.post("/draw", json={"x": x, "y": 21, "color": "#00ff00"})
+    assert client.get("/undo/state").json()["available"] == 9
+    for x in range(14, 16):
+        client.post("/draw", json={"x": x, "y": 21, "color": "#0000ff"})
+    assert client.get("/undo/state").json()["available"] == 10
+    targets = []
+    for number in range(10):
+        result = client.post("/undo", headers={"X-Operation-ID": f"bounded-{number}"}).json()
+        targets.append(result.get("x"))
+    assert 0 not in targets and targets[-1] == 1  # oldest entry was evicted permanently
+
+
+def test_undo_operation_id_is_idempotent_and_new_ids_advance_stack():
+    client = TestClient(main.app)
+    client.get("/")
+    for x in range(2):
+        client.post("/draw", json={"x": x, "y": 22, "color": "#ff0000"})
+    first = client.post("/undo", headers={"X-Operation-ID": "same-undo"}).json()
+    duplicate = client.post("/undo", headers={"X-Operation-ID": "same-undo"}).json()
+    assert duplicate == first
+    second = client.post("/undo", headers={"X-Operation-ID": "next-undo"}).json()
+    assert second["status"] == "undone" and second["x"] != first["x"]
+
+
+def test_undo_history_isolated_by_session_and_survives_refresh():
+    alice, bob = TestClient(main.app), TestClient(main.app)
+    alice.get("/")
+    bob.get("/")
+    alice.post("/draw", json={"x": 1, "y": 23, "color": "#ff0000"})
+    bob.post("/draw", json={"x": 2, "y": 23, "color": "#0000ff"})
+    assert alice.get("/undo/state").json()["available"] == 1
+    assert bob.get("/undo/state").json()["available"] == 1
+    alice.get("/")
+    assert alice.get("/undo/state").json()["available"] == 1
+    result = alice.post("/undo", headers={"X-Operation-ID": "alice-only"}).json()
+    assert result["x"] == 1
+    assert bob.get("/undo/state").json()["available"] == 1
+
+
+def test_clear_is_one_undo_action_and_undo_preserves_later_overwrite():
+    alice, bob = TestClient(main.app), TestClient(main.app)
+    alice.get("/")
+    bob.get("/")
+    for x in (0, 25, 1):
+        alice.post("/draw", json={"x": x, "y": 24, "color": "#ff0000"})
+    assert alice.delete("/clear", headers={"X-Operation-ID": "alice-clear-undo"}).status_code == 200
+    assert alice.get("/undo/state").json()["available"] == 4
+    bob.post("/draw", json={"x": 25, "y": 24, "color": "#0000ff"})
+    clear_undo = alice.post("/undo", headers={"X-Operation-ID": "undo-clear-once"}).json()
+    assert clear_undo["status"] == "partially_skipped"
+    assert clear_undo["restored"] == 2 and clear_undo["skipped"] == 1
+    assert main.pixels["25,24"]["color"] == "#0000FF"
+    next_undo = alice.post("/undo", headers={"X-Operation-ID": "undo-before-clear"}).json()
+    assert next_undo["status"] == "undone"
+    assert next_undo["x"] == 1
+
+
+def test_clear_undo_recovers_partial_shard_failure_with_same_operation_id(monkeypatch):
+    client = TestClient(main.app)
+    client.get("/")
+    client.post("/draw", json={"x": 0, "y": 30, "color": "#ff0000"})
+    client.post("/draw", json={"x": 25, "y": 30, "color": "#00ff00"})
+    assert client.delete("/clear", headers={"X-Operation-ID": "cross-clear-undo"}).status_code == 200
+    original = main.request_shard
+    fail = {"yes": True}
+
+    async def fail_second_tile(shard_id, method, path, *, params=None, body=None):
+        if path.endswith("/undo-clear") and "/tile-01-01/" in path and fail["yes"]:
+            fail["yes"] = False
+            raise main.ShardRequestError(shard_id, "simulated shard outage")
+        return await original(shard_id, method, path, params=params, body=body)
+
+    monkeypatch.setattr(main, "request_shard", fail_second_tile)
+    first = client.post("/undo", headers={"X-Operation-ID": "retry-cross-undo"})
+    assert first.status_code == 503
+    assert client.get("/undo/state").json()["available"] == 3
+    monkeypatch.setattr(main, "request_shard", original)
+    retry = client.post("/undo", headers={"X-Operation-ID": "retry-cross-undo"})
+    assert retry.status_code == 200
+    assert retry.json()["status"] == "undone"
+    assert set(client.get("/state").json()["pixels"]) == {"0,30", "25,30"}
+    assert client.post("/undo", headers={"X-Operation-ID": "retry-cross-undo"}).json() == retry.json()
+
+
+def test_clear_undo_history_survives_coordinator_restart():
+    client = TestClient(main.app)
+    client.get("/")
+    token = client.cookies[main.SESSION_COOKIE]
+    client.post("/draw", json={"x": 9, "y": 31, "color": "#abcdef"})
+    assert client.delete("/clear", headers={"X-Operation-ID": "restart-clear"}).status_code == 200
+    assert client.get("/undo/state").json()["available"] == 2
+    client.close()
+    main.sessions.clear()
+    restarted = TestClient(main.app)
+    restarted.cookies.set(main.SESSION_COOKIE, token)
+    assert restarted.get("/undo/state").json()["available"] == 2
+    undone = restarted.post("/undo", headers={"X-Operation-ID": "restart-clear-undo"})
+    assert undone.status_code == 200 and undone.json()["status"] == "undone"
+    assert restarted.get("/state").json()["pixels"] == {"9,31": "#ABCDEF"}
 
 
 def test_undo_action_survives_coordinator_restart():
@@ -471,6 +776,9 @@ def test_undo_action_survives_coordinator_restart():
     client.get("/")
     token = client.cookies[main.SESSION_COOKIE]
     client.post("/draw", json={"x": 11, "y": 12, "color": "#abcdef"})
+    assert client.get("/undo/state").json()["available"] == 1
+    client.get("/")  # refresh uses coordinator history rather than browser memory
+    assert client.get("/undo/state").json()["available"] == 1
     client.close()
     main.sessions.clear()
     restarted = TestClient(main.app)
@@ -479,6 +787,40 @@ def test_undo_action_survives_coordinator_restart():
     assert result.status_code == 200
     assert result.json()["status"] == "undone"
     assert restarted.get("/state").json()["pixels"] == {}
+
+
+def test_rolling_undo_schema_migrates_existing_committed_draw_history():
+    database = main.OWNERSHIP_DB_PATH
+    with sqlite3.connect(database) as connection:
+        connection.execute("""CREATE TABLE user_draw_actions (
+            operation_id TEXT PRIMARY KEY,user_id TEXT NOT NULL,action_order INTEGER NOT NULL,
+            shard_id TEXT NOT NULL,tile_id TEXT NOT NULL,x INTEGER NOT NULL,y INTEGER NOT NULL,
+            color TEXT NOT NULL,previous_pixel TEXT,epoch INTEGER NOT NULL,sequence INTEGER,
+            status TEXT NOT NULL,undone INTEGER NOT NULL DEFAULT 0,UNIQUE(user_id,action_order))""")
+        for number in range(11):
+            connection.execute("INSERT INTO user_draw_actions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                f"legacy-{number}", "legacy-user", number + 1, "shard-1", "tile-00-00",
+                number, 0, "#FF0000", None, 1, number + 1, "committed", int(number == 0),
+            ))
+    with main.ownership_db() as connection:
+        states = {row["action_id"]: row["status"] for row in connection.execute(
+            "SELECT action_id,status FROM user_undo_history WHERE user_id='legacy-user'")}
+    assert len(states) == 11
+    assert states["legacy-0"] == "consumed"
+    assert main.undo_history_count("legacy-user") == 10
+
+
+def test_multiple_tabs_sharing_a_session_receive_authoritative_undo_count():
+    client = TestClient(main.app)
+    client.get("/")
+    with client.websocket_connect("/ws") as first, client.websocket_connect("/ws") as second:
+        assert first.receive_json()["undo_available"] == 0
+        assert second.receive_json()["undo_available"] == 0
+        client.post("/draw", json={"x": 14, "y": 15, "color": "#abcdef"})
+        assert first.receive_json()["type"] == "draw"
+        assert first.receive_json() == {"type": "undo_state", "available": 1, "limit": 10}
+        assert second.receive_json()["type"] == "draw"
+        assert second.receive_json() == {"type": "undo_state", "available": 1, "limit": 10}
 
 
 def test_reconnect_snapshot_recovers_missed_draw_and_clear():
@@ -512,6 +854,7 @@ def test_clients_connecting_at_different_times_get_current_cursors():
         early.post("/draw", json={"x": 5, "y": 6, "color": "#ff0000"})
         event = early_socket.receive_json()
         assert event["sequence"] == 1
+        assert early_socket.receive_json() == {"type": "undo_state", "available": 1, "limit": 10}
         with late.websocket_connect("/ws") as late_socket:
             late_state = late_socket.receive_json()
             assert late_state["pixels"] == {"5,6": "#FF0000"}
@@ -519,6 +862,7 @@ def test_clients_connecting_at_different_times_get_current_cursors():
             late.post("/draw", json={"x": 6, "y": 6, "color": "#00ff00"})
             assert early_socket.receive_json()["sequence"] == 2
             assert late_socket.receive_json()["sequence"] == 2
+            assert late_socket.receive_json() == {"type": "undo_state", "available": 1, "limit": 10}
 
 
 def test_duplicate_draw_request_does_not_emit_duplicate_websocket_event():
@@ -538,6 +882,7 @@ def test_duplicate_draw_request_does_not_emit_duplicate_websocket_event():
     assert client.post("/draw", json=payload).status_code == 200
     assert len(recorder.messages) == 1
     assert recorder.messages[0]["sequence"] == 1
+    assert client.get("/undo/state").json() == {"available": 1, "limit": 10}
 
 
 def test_reconnect_after_coordinator_memory_restart_uses_durable_shard_state():
@@ -619,7 +964,6 @@ def test_clear_recovery_finishes_after_a_participant_commit_failure(monkeypatch)
             self.messages.append(message)
 
     browser = ConnectedBrowser()
-    main.manager.active_connections.append(browser)
 
     async def fail_one_commit(shard_id, method, path, *, params=None, body=None):
         if path.endswith("/commit") and shard_id == "shard-2":
@@ -629,6 +973,8 @@ def test_clear_recovery_finishes_after_a_participant_commit_failure(monkeypatch)
     monkeypatch.setattr(main, "request_shard", fail_one_commit)
     with TestClient(main.app) as client:
         client.get("/")
+        _, user_id = main.session_for(client.cookies[main.SESSION_COOKIE])
+        main.manager.connect(browser, user_id)
         client.post("/draw", json={"x": 0, "y": 0, "color": "#ff0000"})
         response = client.delete("/clear", headers={"X-Operation-ID": "commit-recovery"})
         assert response.status_code == 503
@@ -653,8 +999,9 @@ def test_clear_recovery_finishes_after_a_participant_commit_failure(monkeypatch)
                 time.sleep(0.05)
         assert phase == "committed"
         assert restarted_client.get("/state").json()["pixels"] == {}
-    assert browser.messages[-1] == {"type": "state", "pixels": {},
-                                    "positions": {"tile-00-00": {"epoch": 1, "sequence": 2}}}
+    state_messages = [message for message in browser.messages if message["type"] == "state"]
+    assert state_messages[-1] == {"type": "state", "pixels": {}, "undo_available": 2,
+                                   "positions": {"tile-00-00": {"epoch": 1, "sequence": 2}}}
     main.manager.disconnect(browser)
 
 

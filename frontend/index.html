@@ -43,7 +43,7 @@
         Colour:
         <input id="color" type="color" value="#ff0000">
       </label>
-      <button id="undo" disabled>Undo last draw (10 attempts)</button>
+      <button id="undo" disabled>Undo (0)</button>
       <button id="clear">Clear my pixels</button>
       <label>Zoom <input id="zoom" type="range" min="1" max="8" value="1"></label>
     </div>
@@ -58,19 +58,28 @@
     const status = document.getElementById("status");
     const clearButton = document.getElementById("clear");
     const undoButton = document.getElementById("undo");
-    let pendingClearId = null;
-    let pendingUndoId = null;
+    let pendingClearId = localStorage.getItem("pendingClearId");
+    let pendingUndoId = localStorage.getItem("pendingUndoId");
     const zoom = document.getElementById("zoom");
     let ready = false;
     let reconnectDelay = 500;
     let socket;
     let reconnectScheduled = false;
     let tilePositions = {};
+    let undoAvailable = 0;
+
+    function setUndoAvailable(value) {
+      if (!Number.isInteger(value) || value < 0 || value > 10) return;
+      undoAvailable = value;
+      undoButton.textContent = `Undo (${undoAvailable})`;
+      undoButton.disabled = !ready || undoAvailable === 0;
+    }
 
     function setReady(value) {
       ready = value;
       clearButton.disabled = !value;
       undoButton.disabled = !value;
+      if (value && undoAvailable === 0) undoButton.disabled = true;
       canvas.style.cursor = value ? "crosshair" : "wait";
     }
     setReady(false);
@@ -98,6 +107,9 @@
     async function connect() {
       setReady(false);
       status.textContent = "Synchronizing canvas...";
+      // A new attempt consumes the scheduled retry. If this attempt fails,
+      // its close handler can schedule exactly one subsequent retry.
+      reconnectScheduled = false;
       socket = new WebSocket(`${wsProtocol}//${window.location.host}/ws`);
       socket.addEventListener("message", (event) => {
       let message;
@@ -105,7 +117,8 @@
       catch (_) { requestResync(); return; }
 
       if (message.type === "state") {
-        if (!validSnapshot(message)) { requestResync(); return; }
+        if (!validSnapshot(message) || !Number.isInteger(message.undo_available) ||
+            message.undo_available < 0 || message.undo_available > 10) { requestResync(); return; }
         ctx.fillStyle = "#ffffff";
         ctx.fillRect(0, 0, 1000, 1000);
 
@@ -117,8 +130,11 @@
         reconnectDelay = 500;
         reconnectScheduled = false;
         setReady(true);
+        setUndoAvailable(message.undo_available);
         status.textContent = "Connected — live collaboration enabled";
       }
+
+      if (message.type === "undo_state") setUndoAvailable(message.available);
 
       if (message.type === "draw") {
         if (!Number.isInteger(message.x) || !Number.isInteger(message.y) ||
@@ -225,7 +241,9 @@
 
     function requestResync() {
       setReady(false);
-      if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1012, "Sequence gap; resync required");
+      // Browser WebSocket.close() only permits code 1000 or private codes
+      // 3000–4999. 1012 is valid for a server close frame but throws here.
+      if (socket && socket.readyState < WebSocket.CLOSING) socket.close(3000, "Sequence gap; resync required");
       else scheduleReconnect();
     }
 
@@ -243,21 +261,21 @@
       if (!ready) return;
       try {
         pendingUndoId ??= crypto.randomUUID();
+        localStorage.setItem("pendingUndoId", pendingUndoId);
         const response = await fetch("/undo", {
           method: "POST", headers: {"X-Operation-ID": pendingUndoId},
         });
-        if (response.status === 429) {
-          pendingUndoId = null;
-          status.textContent = "Maximum of ten undo attempts reached";
-          return;
-        }
         if (!response.ok) throw new Error("Undo failed");
         const result = await response.json();
         pendingUndoId = null;
+        localStorage.removeItem("pendingUndoId");
         status.textContent = result.status === "skipped" ?
-          `Undo skipped; a newer update owns that pixel (${result.attempts_used}/10 attempts)` :
-          result.status === "empty" ? `Nothing to undo (${result.attempts_used}/10 attempts)` :
-          `Undo complete (${result.attempts_used}/10 attempts)`;
+          "Undo skipped; a newer update owns that pixel" :
+          result.status === "partially_skipped" ?
+            `Clear undo restored ${result.restored}; preserved ${result.skipped} newer pixels` :
+          result.status === "nothing_to_undo" ? "Nothing to undo" :
+          "Undo complete";
+        if (Number.isInteger(result.undo_available)) setUndoAvailable(result.undo_available);
       } catch (error) {
         status.textContent = "Undo incomplete — reconnecting to refresh state";
         if (socket) socket.close();
@@ -298,6 +316,7 @@
         if (!ready) return;
         try {
         pendingClearId ??= crypto.randomUUID();
+        localStorage.setItem("pendingClearId", pendingClearId);
         const response = await fetch("/clear", {
           method: "DELETE",
           headers: { "X-Operation-ID": pendingClearId },
@@ -312,6 +331,7 @@
         const data = await response.json();
         status.textContent = `Cleared ${data.cleared} of your pixels`;
         pendingClearId = null;
+        localStorage.removeItem("pendingClearId");
         } catch (error) {
           status.textContent = "Clear failed — reconnecting to refresh state";
           socket.close();

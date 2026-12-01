@@ -2,6 +2,8 @@
 
 Updated 16 November 2026. Current working branch: `tanisha/live-migration`.
 
+> **Historical report:** The observations below describe the `tanisha/live-migration` checkout as of 16 November 2026. Its historical test counts, branch/commit statements, and then-current limits do not describe the present `integration/distributed-prototype` working tree. Since then, the project added durable per-tile Clear history, browser update positions, a global commit journal, coordinated checkpoint replay, a local timelapse player, and a local fault/recovery dashboard. The latest non-Docker Python run passed 98 tests, skipped 1, and deselected 6 integration/browser tests; focused recovery/migration/history/checkpoint tests passed 75. Previous runtime verification reported three isolated recovery tests and six browser tests passing, coordinated checkpoint/restore, and shard-4 migration/restart persistence. In this audit the coordinator API reported all four shards healthy, but Docker Desktop denied CLI access, so container mounts and networks could not be independently inspected. The Caddy public-proxy configuration has not been deployed or tested against a public hostname. See README.md and ARCHITECTURE.md for current implementation boundaries.
+
 ## What the app does now
 
 The browser sends a pixel draw to the coordinator. The coordinator finds which 25×25 tile contains that pixel and sends the draw to the tile's current shard. That shard saves the pixel and its place in the draw history in SQLite. The coordinator then tells connected browsers to paint the change. There are three shard containers, each with its own database volume. The coordinator also keeps session identities and tile ownership in its own SQLite volume.
@@ -58,12 +60,12 @@ To run every check, free port 8000 first by stopping the normal app, then run:
 
 This needs Python 3.12 and Docker. The first run downloads dependencies and Chromium. The script uses its own temporary Compose project and deletes only that project's test volumes.
 
-## Next handoff steps
+## Follow-up items (historical report; rechecked 1 December 2026)
 
-1. Start new work from `tanisha/live-migration`. Keep the active `SHARD_IDS` list fixed while data matters; adding or removing shards needs a separate rebalancing design.
-2. Make Clear part of the ordered history, or define and test a durable cross-shard Clear contract. It currently uses best-effort deletions and can return partial success.
-3. Add positions to browser events so a reconnecting browser can detect missed updates and replay or request a fresh snapshot.
-4. Test larger tile histories, prolonged outages, and repeated crashes around the final cutover. The copy uses bounded log pages, but a long transfer can still take time.
-5. Pin tested runtime dependency versions, review the remaining older design notes, and open a PR when the shared branch is ready.
+1. When Docker CLI access is restored, independently inspect the normal stack's volume/network attachments and repeat the fourth-shard registration and transfer checks. Previous runtime verification reported shard-4 registration, epoch-2 migration, stale-owner rejection, 24 operations during migration, and persistence after restart.
+2. Keep `SHARD_IDS` fixed while existing data matters; registration adds an explicit transfer destination but does not rebalance initial modulo ownership.
+3. The coordinator now has a durable commit journal for Draw, Clear, and Undo, coordinated checkpoint manifests, global replay/hash verification, and a durable restore barrier. The local global-history player and fault/recovery dashboard are implemented. This audit's Python and focused test counts are above; local HTTP health/state/hash and dashboard routes responded, and the shard overview reported all four shards healthy. Docker's daemon is inaccessible to this session, so container-level health and volume/network attachments were not independently checked.
+4. A Caddy public-proxy configuration is prepared with `/admin` blocked and the coordinator port unpublished. It has not been deployed or tested against a public hostname; public hosting remains unverified.
+5. Run opt-in browser and Docker integration suites again when Docker CLI access is available; the ordinary Python suite passes using a workspace temporary-directory workaround.
 
-Current limits: the final handoff briefly pauses draws on that tile; multiple coordinator replicas are unsupported; Clear is not in the draw log; and historical snapshots are read checkpoints rather than stored archives.
+Current code also retains the documented limits: cutover briefly pauses writes to the migrating tile; multiple coordinator replicas and cross-process WebSocket fan-out are unsupported; and Clear/Undo recovery across multiple shards is recoverable but not atomic.

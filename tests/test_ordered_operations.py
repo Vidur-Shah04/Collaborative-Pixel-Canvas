@@ -249,3 +249,63 @@ def test_saved_snapshot_restores_through_clear_replay_after_repeated_restarts(tm
             # pixels removed by the later Clear event.
             assert client.post("/pixels", json=draw).json()["duplicate"] is True
             assert client.get(f"/tiles/{tile}/snapshot").json()["pixels"] == []
+
+
+def test_clear_undo_is_sequenced_idempotent_and_replays_after_restart(tmp_path):
+    database = tmp_path / "clear-undo.sqlite3"
+    tile = "tile-00-00"
+    app = create_app("shard-1", 8001, database)
+    with TestClient(app) as client:
+        draw = {"x": 3, "y": 4, "tile_id": tile, "color": "#ff0000",
+                "owner": "alice", "epoch": 1, "operation_id": "clear-undo-draw"}
+        assert client.post("/pixels", json=draw).status_code == 201
+        baseline = client.post(f"/tiles/{tile}/snapshots").json()
+        assert client.post("/clear/clear-for-undo/prepare", params={"user_id": "alice"}).status_code == 200
+        assert client.post("/clear/clear-for-undo/commit").status_code == 200
+        assert client.post("/clear/clear-for-undo/finalize").status_code == 200
+        clear_event = client.get(f"/tiles/{tile}/operations", params={"after": 1}).json()["operations"][0]
+        undo = {"operation_id": "clear-undo-attempt", "clear_operation_id": "clear-for-undo",
+                "owner": "alice", "epoch": 1,
+                "pixels": [{"x": 3, "y": 4, "color": "#FF0000", "owner": "alice",
+                            "clear_sequence": clear_event["sequence"]}]}
+        restored = client.post(f"/tiles/{tile}/undo-clear", json=undo).json()
+        assert restored["restored"] == 1 and restored["skipped"] == 0
+        assert client.post(f"/tiles/{tile}/undo-clear", json=undo).json()["duplicate"] is True
+        history = client.get(f"/tiles/{tile}/operations", params={"after": 1}).json()["operations"]
+        assert [item["payload"]["kind"] for item in history] == ["clear", "undo_clear"]
+
+    restarted = create_app("shard-1", 8001, database)
+    with TestClient(restarted) as client:
+        restored = client.post(f"/tiles/{tile}/snapshots/{baseline['snapshot_id']}/restore")
+        assert restored.status_code == 200
+        snapshot = client.get(f"/tiles/{tile}/snapshot").json()
+        assert snapshot["pixels"][0]["color"] == "#FF0000"
+        assert snapshot["last_sequence"] == 3
+
+
+def test_clear_undo_does_not_restore_coordinate_touched_then_cleared_later(tmp_path):
+    app = create_app("shard-1", 8001, tmp_path / "later-touch.sqlite3")
+    tile = "tile-00-00"
+    with TestClient(app) as client:
+        alice = {"x": 8, "y": 9, "tile_id": tile, "color": "#ff0000",
+                 "owner": "alice", "epoch": 1, "operation_id": "alice-original"}
+        assert client.post("/pixels", json=alice).status_code == 201
+        assert client.post("/clear/first-clear/prepare", params={"user_id": "alice"}).status_code == 200
+        assert client.post("/clear/first-clear/commit").status_code == 200
+        assert client.post("/clear/first-clear/finalize").status_code == 200
+        first_clear = client.get(f"/tiles/{tile}/operations", params={"after": 1}).json()["operations"][0]
+
+        bob = {**alice, "color": "#0000ff", "owner": "bob", "operation_id": "bob-later-draw"}
+        assert client.post("/pixels", json=bob).status_code == 201
+        assert client.post("/clear/later-clear/prepare", params={"user_id": "bob"}).status_code == 200
+        assert client.post("/clear/later-clear/commit").status_code == 200
+        assert client.post("/clear/later-clear/finalize").status_code == 200
+
+        result = client.post(f"/tiles/{tile}/undo-clear", json={
+            "operation_id": "undo-original-clear", "clear_operation_id": "first-clear",
+            "owner": "alice", "epoch": 1,
+            "pixels": [{"x": 8, "y": 9, "color": "#FF0000", "owner": "alice",
+                        "clear_sequence": first_clear["sequence"]}],
+        }).json()
+        assert result["restored"] == 0 and result["skipped"] == 1
+        assert client.get("/pixels").json()["pixels"] == []

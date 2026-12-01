@@ -1,0 +1,26 @@
+services:
+  shard-4:
+    build:
+      context: .
+      dockerfile: docker/shard.Dockerfile
+    environment:
+      SHARD_ID: shard-4
+      SHARD_IDS: "${SHARD_IDS:-shard-1,shard-2,shard-3}"
+      PORT: "8004"
+      SHARD_DB_PATH: /data/shard.sqlite3
+    volumes:
+      - shard4_demo_data:/data
+    networks:
+      canvas-net:
+        aliases:
+          - shard-4
+    restart: unless-stopped
+
+networks:
+  canvas-net:
+    external: true
+    name: ${CANVAS_NETWORK:?Set CANVAS_NETWORK to the existing normal Compose network name}
+
+volumes:
+  shard4_demo_data:
+    name: canvas-fourth-shard-demo-data

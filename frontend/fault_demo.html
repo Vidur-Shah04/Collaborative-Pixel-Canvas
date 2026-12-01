@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Canvas fault and recovery demo</title>
+  <style>
+    body{font:16px system-ui,sans-serif;max-width:1050px;margin:2rem auto;padding:0 1rem;background:#10141b;color:#e8edf5}
+    a{color:#87c7ff}button,input{font:inherit;padding:.5rem;margin:.25rem;background:#202a37;color:inherit;border:1px solid #526276;border-radius:5px}
+    pre{white-space:pre-wrap;background:#19212b;padding:1rem;border-radius:6px;overflow:auto}.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+    .section{border-top:1px solid #354255;padding:1rem 0}#status{white-space:pre-wrap;color:#c3d2e5}
+  </style>
+</head>
+<body>
+  <h1>Fault and recovery demo</h1>
+  <p>Uses coordinator APIs for shard health, checkpointing, hash verification, runtime registration, and tile transfer. Docker failure injection runs only through the repository’s isolated Compose script.</p>
+  <p><a href="/">Canvas</a> · <a href="/admin/timelapse">Global history player</a></p>
+  <div class="row"><label>Admin token <input id="token" type="password" autocomplete="off"></label><button id="refresh">Refresh status</button><button id="checkpoint">Create checkpoint</button></div>
+  <div class="section"><h2>Shard status</h2><pre id="shards">Not loaded</pre></div>
+  <div class="section"><h2>Runtime shard registration</h2><div class="row"><input id="shard" value="shard-4" aria-label="Shard ID"><input id="url" value="http://shard-4:8004" aria-label="Shard URL"><button id="register">Register</button></div></div>
+  <div class="section"><h2>Tile transfer</h2><div class="row"><label>Tile x <input id="tile-x" type="number" value="0"></label><label>Tile y <input id="tile-y" type="number" value="0"></label><label>Destination <input id="destination" value="shard-4"></label><button id="transfer">Transfer tile</button></div></div>
+  <div class="section"><h2>Hash verification</h2><div class="row"><input id="hash" placeholder="Expected SHA-256 hash" size="68"><button id="verify">Verify live canvas hash</button></div><button id="live-hash">Fill from current canvas</button></div>
+  <div class="section"><h2>Isolated failure demonstrations</h2><p>The script starts a uniquely named Compose project with separate volumes and tears down only that project. It does not use the normal project volumes.</p><pre>powershell -ExecutionPolicy Bypass -File .\scripts\test-fault-injection.ps1</pre><p>Run from the repository root after Docker Desktop is available. To inspect manual isolated steps, see <code>scripts/test-fault-injection.ps1</code>.</p></div>
+  <div id="status" role="status"></div>
+  <script>
+    const token=document.querySelector('#token'),out=document.querySelector('#status');
+    async function api(path,options={}){const response=await fetch(path,{...options,headers:{'X-Admin-Token':token.value,...(options.headers||{})}});let data={};try{data=await response.json();}catch{}if(!response.ok)throw Error(data.detail||response.statusText);return data;}
+    async function refresh(){const [shards,hash,checkpoints]=await Promise.all([api('/admin/shards'),fetch('/hash').then(r=>r.json()),api('/admin/checkpoints')]);document.querySelector('#shards').textContent=JSON.stringify({shards:shards.shards,canvas_hash:hash.hash,pixels:hash.pixels,checkpoints:checkpoints.checkpoints},null,2);out.textContent='Live coordinator APIs responded.';}
+    document.querySelector('#refresh').onclick=()=>refresh().catch(e=>out.textContent=e.message);
+    document.querySelector('#checkpoint').onclick=async()=>{try{const result=await api('/admin/checkpoints',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});out.textContent=JSON.stringify(result,null,2);await refresh();}catch(e){out.textContent=e.message;}};
+    document.querySelector('#register').onclick=async()=>{try{const result=await api('/admin/shards/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({shard_id:document.querySelector('#shard').value,base_url:document.querySelector('#url').value})});out.textContent=JSON.stringify(result,null,2);await refresh();}catch(e){out.textContent=e.message;}};
+    document.querySelector('#transfer').onclick=async()=>{try{const x=Number(document.querySelector('#tile-x').value),y=Number(document.querySelector('#tile-y').value),dest=encodeURIComponent(document.querySelector('#destination').value);const result=await api(`/admin/tiles/${x}/${y}/transfer?destination=${dest}`,{method:'POST'});out.textContent=JSON.stringify(result,null,2);await refresh();}catch(e){out.textContent=e.message;}};
+    document.querySelector('#live-hash').onclick=async()=>{try{const result=await fetch('/hash').then(r=>r.json());document.querySelector('#hash').value=result.hash;out.textContent=JSON.stringify(result,null,2);}catch(e){out.textContent=e.message;}};
+    document.querySelector('#verify').onclick=async()=>{try{const result=await api('/admin/hash/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_hash:document.querySelector('#hash').value})});out.textContent=JSON.stringify(result,null,2);}catch(e){out.textContent=e.message;}};
+  </script>
+</body>
+</html>

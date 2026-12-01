@@ -1,0 +1,5 @@
+{$PUBLIC_DOMAIN} {
+	@admin path /admin /admin/*
+	respond @admin 404
+	reverse_proxy coordinator:8000
+}

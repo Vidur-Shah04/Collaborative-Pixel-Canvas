@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Canvas history player</title>
+  <style>
+    body{font:16px system-ui,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#10141b;color:#e8edf5}
+    a{color:#87c7ff}button,input,select{font:inherit;padding:.5rem;margin:.25rem;background:#202a37;color:inherit;border:1px solid #526276;border-radius:5px}
+    canvas{width:min(78vw,760px);height:min(78vw,760px);image-rendering:pixelated;border:1px solid #526276;background:white;display:block;margin-top:1rem}
+    #status{white-space:pre-wrap;color:#c3d2e5}.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+  </style>
+</head>
+<body>
+  <h1>Global history player</h1>
+  <p>Frames are replayed by coordinator commit position from a completed coordinated checkpoint. The API key stays in this tab’s memory.</p>
+  <p><a href="/">Canvas</a> · <a href="/admin/fault-demo">Fault and recovery demo</a></p>
+  <div class="row"><label>Admin token <input id="token" type="password" autocomplete="off"></label><button id="load">Load checkpoints</button></div>
+  <div class="row"><label>Checkpoint <select id="checkpoint"></select></label><button id="refresh">Refresh range</button></div>
+  <div class="row"><label>Commit position <input id="position" type="range" min="0" max="0" value="0" style="width:min(55vw,600px)"></label><span id="position-label">0</span><button id="play">Play</button></div>
+  <div id="status" role="status"></div><canvas id="frame" width="1000" height="1000"></canvas>
+  <script>
+    const token=document.querySelector('#token'), select=document.querySelector('#checkpoint'), slider=document.querySelector('#position'), playButton=document.querySelector('#play');
+    const status=document.querySelector('#status'), canvas=document.querySelector('#frame'), ctx=canvas.getContext('2d');
+    let timer=null, baseline=0;
+    async function api(path, options={}) { const response=await fetch(path,{...options,headers:{'X-Admin-Token':token.value,...(options.headers||{})}}); const data=await response.json(); if(!response.ok) throw Error(data.detail||response.statusText); return data; }
+    function render(colors){ctx.clearRect(0,0,1000,1000);for(const [point,color] of Object.entries(colors)){const [x,y]=point.split(',').map(Number);ctx.fillStyle=color;ctx.fillRect(x,y,1,1);}}
+    async function frame(){const id=encodeURIComponent(select.value),position=Number(slider.value);const item=await api(`/admin/checkpoints/${id}/frame?through_position=${position}`);render(item.colors);document.querySelector('#position-label').textContent=`${item.through_position} · ${item.pixels} pixels · ${item.hash}`;status.textContent=`Checkpoint ${item.checkpoint_id}, baseline ${item.baseline_position}. Position ${item.through_position} is coordinator-global.`;}
+    async function load(){const data=await api('/admin/checkpoints');const completed=data.checkpoints.filter(c=>c.status==='completed');select.replaceChildren(...completed.map(c=>{const o=document.createElement('option');o.value=c.checkpoint_id;o.textContent=`${c.checkpoint_id} · position ${c.commit_position} · ${c.canvas_hash}`;return o;}));if(!completed.length)throw Error('No completed checkpoint is available.');await range();}
+    async function range(){const history=await api('/admin/history');const item=await api(`/admin/checkpoints/${encodeURIComponent(select.value)}`);baseline=item.commit_position;slider.min=baseline;slider.max=Math.max(baseline,history.latest_position);slider.value=slider.max;await frame();}
+    document.querySelector('#load').onclick=()=>load().catch(e=>status.textContent=e.message);
+    document.querySelector('#refresh').onclick=()=>range().catch(e=>status.textContent=e.message);
+    slider.oninput=()=>{document.querySelector('#position-label').textContent=slider.value;};slider.onchange=()=>frame().catch(e=>status.textContent=e.message);
+    select.onchange=()=>range().catch(e=>status.textContent=e.message);
+    playButton.onclick=()=>{if(timer){clearInterval(timer);timer=null;playButton.textContent='Play';return;}playButton.textContent='Pause';timer=setInterval(()=>{if(Number(slider.value)>=Number(slider.max)){clearInterval(timer);timer=null;playButton.textContent='Play';return;}slider.value=Number(slider.value)+1;frame().catch(e=>{status.textContent=e.message;clearInterval(timer);timer=null;playButton.textContent='Play';});},500);};
+  </script>
+</body>
+</html>

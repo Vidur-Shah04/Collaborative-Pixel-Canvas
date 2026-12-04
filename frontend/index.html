@@ -4,58 +4,147 @@
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Pixel Canvas</title>
+  <meta name="theme-color" content="#101827">
+  <title>Collaborative Pixel Canvas</title>
     <style>
-    body {
-      font-family: system-ui, sans-serif;
-      text-align: center;
-      margin: 24px;
-    }
+  :root {
+    color-scheme: dark;
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: #e7edf7;
+    background: #0b1220;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    --panel: #121d2c;
+    --panel-raised: #182638;
+    --border: #2b3c52;
+    --muted: #9badc4;
+    --accent: #61d5c2;
+    --blue: #79b8ff;
+  }
 
-    .controls {
-      margin: 16px;
-      display: flex;
-      justify-content: center;
-      gap: 12px;
-      align-items: center;
-      flex-wrap: wrap;
-    }
-
-    canvas {
-      width: min(80vw, 700px);
-      height: min(80vw, 700px);
-      border: 1px solid #777;
-      image-rendering: pixelated;
-      cursor: crosshair;
-      touch-action: none;
-    }
-
-    button, input {
-      padding: 8px;
-    }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-width: 320px; background: radial-gradient(ellipse at 70% 0%, #14243a 0, #0b1220 55%); }
+  button, input { font: inherit; }
+  button, input[type="text"], input[type="range"] { accent-color: var(--accent); }
+  button {
+    min-height: 42px; border: 1px solid var(--border); border-radius: 9px;
+    padding: 0 15px; color: #e7edf7; background: var(--panel-raised);
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  button:hover:not(:disabled) { border-color: var(--blue); background: #20344b; }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  button:disabled { cursor: not-allowed; opacity: .48; }
+  a { color: #9acbff; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .shell { max-width: 1400px; margin: 0 auto; padding: 22px clamp(16px, 3vw, 40px) 36px; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; gap: 20px; padding-bottom: 22px; border-bottom: 1px solid rgba(155, 173, 196, .18); }
+  .brand { display: flex; align-items: center; gap: 12px; color: #f3f7fc; font-weight: 750; letter-spacing: .01em; }
+  .brand-mark { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 11px; color: #06221f; background: var(--accent); font-weight: 900; }
+  .nav { display: flex; flex-wrap: wrap; gap: 18px; font-size: .9rem; }
+  .intro { padding: 28px 0 22px; }
+  .eyebrow { color: var(--accent); font-size: .76rem; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
+  h1 { margin: 8px 0; color: #f3f7fc; font-size: clamp(1.8rem, 3vw, 2.45rem); letter-spacing: -.035em; }
+  .intro p, .subtle { max-width: 720px; margin: 0; color: var(--muted); line-height: 1.6; }
+  .workspace { display: grid; grid-template-columns: minmax(230px, 285px) minmax(0, 1fr); align-items: start; gap: 18px; }
+  .panel { border: 1px solid var(--border); border-radius: 14px; background: rgba(18, 29, 44, .94); box-shadow: 0 18px 45px rgba(0, 0, 0, .18); }
+  .tools { padding: 20px; }
+  h2 { margin: 0; color: #f3f7fc; font-size: 1.05rem; }
+  .tools .subtle { margin: 7px 0 20px; font-size: .88rem; }
+  .field { display: grid; gap: 9px; margin: 18px 0; color: #d7e1ef; font-size: .9rem; font-weight: 650; }
+  .color-row { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 9px; }
+  input[type="color"] { width: 52px; height: 42px; padding: 4px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-raised); }
+  input[type="text"] { min-width: 0; min-height: 42px; border: 1px solid var(--border); border-radius: 9px; padding: 0 11px; color: #edf3fa; background: #0d1725; }
+  input[aria-invalid="true"] { border-color: #ff8585; }
+  .actions { display: grid; grid-template-columns: 1fr; gap: 9px; margin: 22px 0; }
+  #undo { border-color: #3a7d78; color: #bcfff2; }
+  #clear { border-color: #704b50; color: #ffc0c0; }
+  .zoom-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .zoom-row input { width: 125px; }
+  .tip { margin: 20px 0 0; padding-top: 16px; border-top: 1px solid var(--border); color: var(--muted); font-size: .82rem; line-height: 1.55; }
+  .canvas-panel { min-width: 0; padding: 18px; }
+  .canvas-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 2px 2px 15px; }
+  .canvas-heading .subtle { margin-top: 5px; font-size: .85rem; }
+  #status { flex: 0 0 auto; max-width: 290px; margin: 0; padding: 7px 10px; border: 1px solid #8a743c; border-radius: 999px; color: #f2d89b; background: #332b1a; font-size: .78rem; text-align: center; }
+  #status[data-state="connected"] { border-color: #367b70; color: #a7f2e4; background: #142e2c; }
+  .canvas-viewport { max-width: 100%; overflow: auto; border: 1px solid #34465c; border-radius: 10px; background: #fff; }
+  canvas { display: block; width: min(80vw, 700px); height: min(80vw, 700px); image-rendering: pixelated; cursor: crosshair; touch-action: none; }
+  .canvas-footer { display: flex; justify-content: space-between; gap: 12px; padding: 12px 3px 1px; color: var(--muted); font-size: .82rem; }
+  #activity { margin: 0; text-align: right; }
+  @media (max-width: 800px) {
+    .workspace { grid-template-columns: 1fr; }
+    .tools { order: 1; }
+    .canvas-panel { order: 0; }
+    .actions { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 520px) {
+    .topbar, .canvas-heading { align-items: flex-start; flex-direction: column; }
+    .nav { gap: 12px; }
+    .canvas-panel { padding: 12px; }
+    .canvas-footer { flex-direction: column; }
+    #activity { text-align: left; }
+  }
   </style>
   </head>
   <body>
-    <h1>Collaborative Pixel Canvas</h1>
-
-    <div class="controls">
-      <label>
-        Colour:
-        <input id="color" type="color" value="#ff0000">
-      </label>
-      <button id="undo" disabled>Undo (0)</button>
-      <button id="clear">Clear my pixels</button>
-      <label>Zoom <input id="zoom" type="range" min="1" max="8" value="1"></label>
-    </div>
-
-    <canvas id="canvas" width="1000" height="1000"></canvas>
-    <p id="status">Connecting...</p>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Collaborative Pixel Canvas home"><span class="brand-mark" aria-hidden="true">PX</span><span>Collaborative Pixel Canvas</span></a>
+      <nav class="nav" aria-label="Project pages">
+        <a href="/">Canvas</a>
+        <a href="/admin/timelapse">History player</a>
+        <a href="/admin/fault-demo">System demo</a>
+      </nav>
+    </header>
+    <section class="intro">
+      <div class="eyebrow">Distributed systems · live collaboration</div>
+      <h1>Make a mark. See it everywhere.</h1>
+      <p>Draw together on a shared 1000 × 1000 canvas. Updates are committed by tile-owning shards and synchronized to connected sessions.</p>
+    </section>
+    <section class="workspace" aria-label="Canvas workspace">
+      <aside class="panel tools" aria-labelledby="tools-title">
+        <h2 id="tools-title">Drawing tools</h2>
+        <p class="subtle">Your Undo history belongs to this browser session.</p>
+        <label class="field" for="color">Selected colour
+          <span class="color-row">
+            <input id="color" type="color" value="#ff0000" aria-label="Choose a colour">
+            <input id="color-hex" type="text" value="#ff0000" maxlength="7" spellcheck="false" autocomplete="off" aria-label="Colour HEX value">
+          </span>
+        </label>
+        <div class="actions">
+          <button id="undo" disabled>Undo (0)</button>
+          <button id="clear" disabled>Clear my pixels</button>
+        </div>
+        <label class="field zoom-row" for="zoom">Canvas zoom
+          <input id="zoom" type="range" min="1" max="8" value="1" aria-label="Canvas zoom">
+        </label>
+        <p class="tip">Choose a colour, then click or tap a cell. Zoom changes the display size only; drawing remains on the 1000 × 1000 logical grid.</p>
+      </aside>
+      <section class="panel canvas-panel" aria-labelledby="canvas-title">
+        <div class="canvas-heading">
+          <div>
+            <h2 id="canvas-title">Shared canvas <span class="subtle">· 1000 × 1000 pixels · 25 × 25 tiles</span></h2>
+            <p class="subtle">Each tile is routed to its current owner shard.</p>
+          </div>
+          <p id="status" role="status" aria-live="polite" data-state="syncing">Connecting...</p>
+        </div>
+        <div class="canvas-viewport">
+          <canvas id="canvas" width="1000" height="1000" aria-label="Shared pixel canvas"></canvas>
+        </div>
+        <footer class="canvas-footer">
+          <span>Live updates arrive over the coordinator WebSocket.</span>
+          <p id="activity" aria-live="polite">Waiting for the first canvas snapshot.</p>
+        </footer>
+      </section>
+    </section>
+  </main>
 
     <script>
     const canvas = document.getElementById("canvas");
     const ctx = canvas.getContext("2d");
     const colorInput = document.getElementById("color");
+    const colorHexInput = document.getElementById("color-hex");
     const status = document.getElementById("status");
+    const activity = document.getElementById("activity");
     const clearButton = document.getElementById("clear");
     const undoButton = document.getElementById("undo");
     let pendingClearId = localStorage.getItem("pendingClearId");
@@ -67,6 +156,7 @@
     let reconnectScheduled = false;
     let tilePositions = {};
     let undoAvailable = 0;
+    let colorValid = true;
 
     function setUndoAvailable(value) {
       if (!Number.isInteger(value) || value < 0 || value > 10) return;
@@ -77,6 +167,7 @@
 
     function setReady(value) {
       ready = value;
+      status.dataset.state = value ? "connected" : "syncing";
       clearButton.disabled = !value;
       undoButton.disabled = !value;
       if (value && undoAvailable === 0) undoButton.disabled = true;
@@ -89,6 +180,18 @@
       canvas.style.width = `${size}px`;
       canvas.style.height = `${size}px`;
     }
+    colorInput.addEventListener("input", () => {
+      colorHexInput.value = colorInput.value;
+      colorHexInput.setAttribute("aria-invalid", "false");
+      colorValid = true;
+    });
+    colorHexInput.addEventListener("input", () => {
+      const value = colorHexInput.value.trim();
+      colorValid = /^#[0-9A-Fa-f]{6}$/.test(value);
+      colorHexInput.setAttribute("aria-invalid", String(!colorValid));
+      if (colorValid) colorInput.value = value;
+      else status.textContent = "Enter a valid HEX colour such as #A1B2C3.";
+    });
     zoom.addEventListener("input", applyZoom);
     window.addEventListener("resize", applyZoom);
     applyZoom();
@@ -132,6 +235,7 @@
         setReady(true);
         setUndoAvailable(message.undo_available);
         status.textContent = "Connected — live collaboration enabled";
+        activity.textContent = "Canvas snapshot synchronized.";
       }
 
       if (message.type === "undo_state") setUndoAvailable(message.available);
@@ -148,6 +252,7 @@
         if (disposition === "duplicate") return;
         tilePositions[message.tile_id] = {epoch: message.epoch, sequence: message.sequence};
         paint(message.x, message.y, message.color);
+        activity.textContent = `Pixel update at (${message.x}, ${message.y}).`;
       }
 
       if (message.type === "clear") {
@@ -174,6 +279,7 @@
           ctx.fillStyle = "#ffffff";
           ctx.fillRect(x, y, 1, 1);
         }
+        activity.textContent = `Clear update received for ${message.pixels.length} pixels.`;
       }
 
       if (message.type === "undo") {
@@ -197,6 +303,7 @@
             ctx.fillRect(message.x, message.y, 1, 1);
           }
         }
+        activity.textContent = `Undo update at (${message.x}, ${message.y}).`;
       }
       });
       socket.addEventListener("close", () => {
@@ -285,6 +392,11 @@
 
     canvas.addEventListener("pointerdown", async (event) => {
       if (!ready) return;
+      if (!colorValid) {
+        status.textContent = "Enter a valid HEX colour before drawing.";
+        colorHexInput.focus();
+        return;
+      }
       const rect = canvas.getBoundingClientRect();
       const x = Math.floor(
         (event.clientX - rect.left) / rect.width * 1000

@@ -1,37 +1,325 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827">
   <title>Canvas history player</title>
   <style>
-    body{font:16px system-ui,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#10141b;color:#e8edf5}
-    a{color:#87c7ff}button,input,select{font:inherit;padding:.5rem;margin:.25rem;background:#202a37;color:inherit;border:1px solid #526276;border-radius:5px}
-    canvas{width:min(78vw,760px);height:min(78vw,760px);image-rendering:pixelated;border:1px solid #526276;background:white;display:block;margin-top:1rem}
-    #status{white-space:pre-wrap;color:#c3d2e5}.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+    :root {
+      color-scheme: dark;
+      font: 16px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #e7edf7;
+      background: #0b1220;
+      --panel: #121d2c;
+      --raised: #182638;
+      --border: #2b3c52;
+      --muted: #9badc4;
+      --accent: #61d5c2;
+      --blue: #9acbff;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; background: radial-gradient(ellipse at 70% 0%, #14243a 0, #0b1220 55%); }
+    button, input, select { font: inherit; }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    button, select {
+      min-height: 42px; border: 1px solid var(--border); border-radius: 9px;
+      padding: 0 13px; color: #e7edf7; background: var(--raised); cursor: pointer;
+    }
+    button:hover:not(:disabled), select:hover { border-color: var(--blue); }
+    button:disabled { cursor: not-allowed; opacity: .48; }
+    input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .shell { max-width: 1280px; margin: auto; padding: 22px clamp(16px, 3vw, 40px) 36px; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; gap: 20px; padding-bottom: 20px; border-bottom: 1px solid rgba(155, 173, 196, .18); }
+    .brand { display: flex; align-items: center; gap: 11px; color: #f3f7fc; font-weight: 750; }
+    .mark { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; color: #06221f; background: var(--accent); font-weight: 900; }
+    nav { display: flex; flex-wrap: wrap; gap: 18px; font-size: .9rem; }
+    .intro { padding: 26px 0 20px; }
+    .eyebrow { color: var(--accent); font-size: .76rem; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
+    h1 { margin: 8px 0; color: #f3f7fc; font-size: clamp(1.8rem, 3vw, 2.4rem); letter-spacing: -.035em; }
+    h2 { margin: 0; color: #f3f7fc; font-size: 1.05rem; }
+    p { color: var(--muted); }
+    .intro p { max-width: 760px; margin: 0; line-height: 1.6; }
+    .panel { border: 1px solid var(--border); border-radius: 14px; background: rgba(18, 29, 44, .94); box-shadow: 0 18px 45px rgba(0, 0, 0, .18); }
+    .controls { display: grid; gap: 17px; padding: 20px; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    label { color: #d7e1ef; font-size: .9rem; font-weight: 650; }
+    input[type="password"] { width: min(390px, 72vw); min-height: 42px; border: 1px solid var(--border); border-radius: 9px; padding: 0 11px; color: #edf3fa; background: #0d1725; }
+    input[type="range"] { flex: 1 1 240px; min-width: 160px; accent-color: var(--accent); }
+    #position-label { overflow-wrap: anywhere; color: var(--accent); font-variant-numeric: tabular-nums; }
+    .timeline { display: grid; grid-template-columns: auto minmax(180px, 1fr) auto; gap: 12px; align-items: center; }
+    .playback { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; }
+    #play { min-width: 94px; border-color: #3a7d78; color: #bcfff2; }
+    #status { min-height: 24px; margin: 0; color: #b7c8dd; }
+    .frame-panel { margin-top: 16px; padding: 18px; }
+    .frame-heading { display: flex; justify-content: space-between; gap: 16px; align-items: baseline; margin-bottom: 12px; }
+    .hint { margin: 0; font-size: .84rem; }
+    .canvas-wrap { max-width: 100%; overflow: auto; border: 1px solid #34465c; border-radius: 10px; background: white; }
+    canvas { display: block; width: min(78vw, 760px); height: min(78vw, 760px); image-rendering: pixelated; }
+    .zoom-controls { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; }
+    .zoom-controls label { white-space: nowrap; }
+    .zoom-controls input { flex: 1 1 200px; min-width: 140px; accent-color: var(--accent); }
+    #zoom-label { min-width: 4ch; color: var(--accent); font-variant-numeric: tabular-nums; text-align: right; }
+    @media (max-width: 620px) {
+      .topbar, .frame-heading { align-items: flex-start; flex-direction: column; }
+      nav { gap: 12px; }
+      .timeline { grid-template-columns: 1fr auto; }
+      .timeline input { grid-column: 1 / -1; grid-row: 2; }
+      .controls, .frame-panel { padding: 14px; }
+    }
   </style>
 </head>
 <body>
-  <h1>Global history player</h1>
-  <p>Frames are replayed by coordinator commit position from a completed coordinated checkpoint. The API key stays in this tab’s memory.</p>
-  <p><a href="/">Canvas</a> · <a href="/admin/fault-demo">Fault and recovery demo</a></p>
-  <div class="row"><label>Admin token <input id="token" type="password" autocomplete="off"></label><button id="load">Load checkpoints</button></div>
-  <div class="row"><label>Checkpoint <select id="checkpoint"></select></label><button id="refresh">Refresh range</button></div>
-  <div class="row"><label>Commit position <input id="position" type="range" min="0" max="0" value="0" style="width:min(55vw,600px)"></label><span id="position-label">0</span><button id="play">Play</button></div>
-  <div id="status" role="status"></div><canvas id="frame" width="1000" height="1000"></canvas>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/"><span class="mark" aria-hidden="true">PX</span>Collaborative Pixel Canvas</a>
+      <nav aria-label="Project pages">
+        <a href="/">Canvas</a>
+        <a href="/admin/timelapse" aria-current="page">History player</a>
+        <a href="/admin/fault-demo">System demo</a>
+      </nav>
+    </header>
+    <section class="intro">
+      <div class="eyebrow">Committed history · coordinator journal</div>
+      <h1>Global history player</h1>
+      <p>Inspect reconstructed frames from a completed coordinated checkpoint. Each frame follows a global commit position; this is history replay, not a generated animation.</p>
+    </section>
+    <section class="panel controls" aria-label="History playback controls">
+      <div class="row">
+        <label for="token">Admin token</label>
+        <input id="token" type="password" autocomplete="off" aria-label="Admin token">
+        <button id="load" type="button">Load checkpoints</button>
+      </div>
+      <div class="row">
+        <label for="checkpoint">Checkpoint</label>
+        <select id="checkpoint" aria-label="Checkpoint" disabled><option value="">Load checkpoints first</option></select>
+        <button id="refresh" type="button" disabled>Refresh range</button>
+      </div>
+      <div class="timeline">
+        <label for="position">Commit position</label>
+        <input id="position" type="range" min="0" max="0" value="0" disabled aria-label="Global commit position">
+        <output id="position-label" for="position">No frame loaded</output>
+      </div>
+      <div class="playback">
+        <button id="first" type="button" disabled>First frame</button>
+        <button id="previous" type="button" disabled>Previous</button>
+        <button id="play" type="button" disabled>Play</button>
+        <button id="next" type="button" disabled>Next</button>
+        <button id="latest" type="button" disabled>Latest</button>
+        <label for="speed">Playback interval</label>
+        <select id="speed" aria-label="Playback speed">
+          <option value="2000">0.5x</option>
+          <option value="1000" selected>1x</option>
+          <option value="500">2x</option>
+          <option value="250">4x</option>
+        </select>
+      </div>
+      <p id="status" role="status" aria-live="polite">Enter the admin token to load available completed checkpoints.</p>
+    </section>
+    <section class="panel frame-panel" aria-labelledby="frame-title">
+      <div class="frame-heading">
+        <h2 id="frame-title">Reconstructed canvas</h2>
+        <p class="hint">Frame hash and visible pixel count appear after loading.</p>
+      </div>
+      <div class="zoom-controls">
+        <label for="zoom">Canvas zoom</label>
+        <input id="zoom" type="range" min="1" max="8" value="1" aria-label="Canvas zoom">
+        <output id="zoom-label" for="zoom">100%</output>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="frame" width="1000" height="1000" aria-label="Historical canvas frame"></canvas>
+      </div>
+    </section>
+  </main>
   <script>
-    const token=document.querySelector('#token'), select=document.querySelector('#checkpoint'), slider=document.querySelector('#position'), playButton=document.querySelector('#play');
-    const status=document.querySelector('#status'), canvas=document.querySelector('#frame'), ctx=canvas.getContext('2d');
-    let timer=null, baseline=0;
-    async function api(path, options={}) { const response=await fetch(path,{...options,headers:{'X-Admin-Token':token.value,...(options.headers||{})}}); const data=await response.json(); if(!response.ok) throw Error(data.detail||response.statusText); return data; }
-    function render(colors){ctx.clearRect(0,0,1000,1000);for(const [point,color] of Object.entries(colors)){const [x,y]=point.split(',').map(Number);ctx.fillStyle=color;ctx.fillRect(x,y,1,1);}}
-    async function frame(){const id=encodeURIComponent(select.value),position=Number(slider.value);const item=await api(`/admin/checkpoints/${id}/frame?through_position=${position}`);render(item.colors);document.querySelector('#position-label').textContent=`${item.through_position} · ${item.pixels} pixels · ${item.hash}`;status.textContent=`Checkpoint ${item.checkpoint_id}, baseline ${item.baseline_position}. Position ${item.through_position} is coordinator-global.`;}
-    async function load(){const data=await api('/admin/checkpoints');const completed=data.checkpoints.filter(c=>c.status==='completed');select.replaceChildren(...completed.map(c=>{const o=document.createElement('option');o.value=c.checkpoint_id;o.textContent=`${c.checkpoint_id} · position ${c.commit_position} · ${c.canvas_hash}`;return o;}));if(!completed.length)throw Error('No completed checkpoint is available.');await range();}
-    async function range(){const history=await api('/admin/history');const item=await api(`/admin/checkpoints/${encodeURIComponent(select.value)}`);baseline=item.commit_position;slider.min=baseline;slider.max=Math.max(baseline,history.latest_position);slider.value=slider.max;await frame();}
-    document.querySelector('#load').onclick=()=>load().catch(e=>status.textContent=e.message);
-    document.querySelector('#refresh').onclick=()=>range().catch(e=>status.textContent=e.message);
-    slider.oninput=()=>{document.querySelector('#position-label').textContent=slider.value;};slider.onchange=()=>frame().catch(e=>status.textContent=e.message);
-    select.onchange=()=>range().catch(e=>status.textContent=e.message);
-    playButton.onclick=()=>{if(timer){clearInterval(timer);timer=null;playButton.textContent='Play';return;}playButton.textContent='Pause';timer=setInterval(()=>{if(Number(slider.value)>=Number(slider.max)){clearInterval(timer);timer=null;playButton.textContent='Play';return;}slider.value=Number(slider.value)+1;frame().catch(e=>{status.textContent=e.message;clearInterval(timer);timer=null;playButton.textContent='Play';});},500);};
+    const token = document.querySelector("#token");
+    const select = document.querySelector("#checkpoint");
+    const slider = document.querySelector("#position");
+    const playButton = document.querySelector("#play");
+    const status = document.querySelector("#status");
+    const canvas = document.querySelector("#frame");
+    const ctx = canvas.getContext("2d");
+    const zoom = document.querySelector("#zoom");
+    const zoomLabel = document.querySelector("#zoom-label");
+    const controls = ["refresh", "first", "previous", "next", "latest"];
+    let baseline = 0;
+    let playing = false;
+    let playbackTimer = null;
+
+    function applyZoom() {
+      const size = Math.min(window.innerWidth * 0.78, 760) * Number(zoom.value);
+      canvas.style.width = `${size}px`;
+      canvas.style.height = `${size}px`;
+      zoomLabel.value = `${Number(zoom.value) * 100}%`;
+    }
+
+    zoom.addEventListener("input", applyZoom);
+    window.addEventListener("resize", applyZoom);
+    applyZoom();
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, {
+        ...options,
+        headers: { "X-Admin-Token": token.value, ...(options.headers || {}) },
+      });
+      let data;
+      try {
+        data = await response.json();
+      } catch {
+        throw new Error(`Request failed (${response.status}); the server returned no JSON response.`);
+      }
+      if (!response.ok) throw new Error(data.detail || response.statusText);
+      return data;
+    }
+
+    function render(colors) {
+      ctx.clearRect(0, 0, 1000, 1000);
+      for (const [point, color] of Object.entries(colors)) {
+        const [x, y] = point.split(",").map(Number);
+        ctx.fillStyle = color;
+        ctx.fillRect(x, y, 1, 1);
+      }
+    }
+
+    function stopPlayback() {
+      playing = false;
+      clearTimeout(playbackTimer);
+      playbackTimer = null;
+      playButton.textContent = "Play";
+    }
+
+    function updateButtons() {
+      const current = Number(slider.value);
+      const last = Number(slider.max);
+      document.querySelector("#first").disabled = !select.value || current <= baseline;
+      document.querySelector("#previous").disabled = !select.value || current <= baseline;
+      document.querySelector("#next").disabled = !select.value || current >= last;
+      document.querySelector("#latest").disabled = !select.value || current >= last;
+      playButton.disabled = !select.value || baseline >= last;
+    }
+
+    async function frame() {
+      const id = encodeURIComponent(select.value);
+      const position = Number(slider.value);
+      const item = await api(`/admin/checkpoints/${id}/frame?through_position=${position}`);
+      render(item.colors);
+      document.querySelector("#position-label").textContent =
+        `${item.through_position} · ${item.pixels} pixels · SHA-256 ${item.hash}`;
+      status.textContent =
+        `Checkpoint ${item.checkpoint_id}; baseline ${item.baseline_position}. Position ${item.through_position} is coordinator-global.`;
+      updateButtons();
+    }
+
+    async function range() {
+      stopPlayback();
+      select.disabled = true;
+      slider.disabled = true;
+      try {
+        const [history, checkpoint] = await Promise.all([
+          api("/admin/history"),
+          api(`/admin/checkpoints/${encodeURIComponent(select.value)}`),
+        ]);
+        if (!history.history_complete) {
+          throw new Error("History is incomplete while a coordinator operation is pending; retry after recovery.");
+        }
+        baseline = checkpoint.commit_position;
+        slider.min = String(baseline);
+        slider.max = String(Math.max(baseline, history.latest_position));
+        slider.value = slider.max;
+        await frame();
+        slider.disabled = false;
+      } finally {
+        select.disabled = false;
+        updateButtons();
+      }
+    }
+
+    async function load() {
+      stopPlayback();
+      status.textContent = "Loading completed checkpoints...";
+      const data = await api("/admin/checkpoints");
+      const completed = data.checkpoints.filter((item) => item.status === "completed");
+      select.replaceChildren(...completed.map((item) => {
+        const option = document.createElement("option");
+        option.value = item.checkpoint_id;
+        option.textContent = `${item.checkpoint_id} · position ${item.commit_position}`;
+        return option;
+      }));
+      select.disabled = completed.length === 0;
+      document.querySelector("#refresh").disabled = completed.length === 0;
+      if (!completed.length) {
+        slider.disabled = true;
+        updateButtons();
+        throw new Error("No completed checkpoint is available.");
+      }
+      await range();
+    }
+
+    async function moveTo(position) {
+      stopPlayback();
+      slider.value = String(Math.max(baseline, Math.min(Number(slider.max), position)));
+      await frame();
+    }
+
+    async function advancePlayback() {
+      if (!playing) return;
+      const next = Number(slider.value) + 1;
+      if (next > Number(slider.max)) {
+        stopPlayback();
+        return;
+      }
+      slider.value = String(next);
+      try {
+        await frame();
+        if (playing) playbackTimer = setTimeout(advancePlayback, Number(document.querySelector("#speed").value));
+      } catch (error) {
+        stopPlayback();
+        status.textContent = error.message;
+      }
+    }
+
+    document.querySelector("#load").addEventListener("click", () => {
+      load().catch((error) => { status.textContent = error.message; });
+    });
+    document.querySelector("#refresh").addEventListener("click", () => {
+      range().catch((error) => { status.textContent = error.message; });
+    });
+    document.querySelector("#first").addEventListener("click", () => {
+      moveTo(baseline).catch((error) => { status.textContent = error.message; });
+    });
+    document.querySelector("#previous").addEventListener("click", () => {
+      moveTo(Number(slider.value) - 1).catch((error) => { status.textContent = error.message; });
+    });
+    document.querySelector("#next").addEventListener("click", () => {
+      moveTo(Number(slider.value) + 1).catch((error) => { status.textContent = error.message; });
+    });
+    document.querySelector("#latest").addEventListener("click", () => {
+      moveTo(Number(slider.max)).catch((error) => { status.textContent = error.message; });
+    });
+    slider.addEventListener("input", () => {
+      document.querySelector("#position-label").textContent = `Position ${slider.value}`;
+      updateButtons();
+    });
+    slider.addEventListener("change", () => {
+      frame().catch((error) => { status.textContent = error.message; });
+    });
+    select.addEventListener("change", () => {
+      range().catch((error) => { status.textContent = error.message; });
+    });
+    playButton.addEventListener("click", () => {
+      if (playing) {
+        stopPlayback();
+        return;
+      }
+      if (Number(slider.value) >= Number(slider.max)) return;
+      playing = true;
+      playButton.textContent = "Pause";
+      playbackTimer = setTimeout(
+        advancePlayback, Number(document.querySelector("#speed").value),
+      );
+    });
+    controls.forEach((id) => document.querySelector(`#${id}`).addEventListener("click", updateButtons));
   </script>
 </body>
 </html>

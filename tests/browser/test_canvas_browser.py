@@ -4,6 +4,7 @@ import subprocess
 import os
 import json
 import uuid
+from urllib.parse import urlsplit
 
 import pytest
 sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
@@ -12,6 +13,7 @@ sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
 pytestmark = [pytest.mark.browser, pytest.mark.skipif(
     os.getenv("RUN_BROWSER_INTEGRATION") != "1", reason="browser tests are opt-in"
 )]
+COORDINATOR_URL = os.getenv("COORDINATOR_URL", "http://localhost:8000").rstrip("/")
 
 
 def compose(*args):
@@ -42,13 +44,15 @@ def page():
     if labels.get("com.docker.compose.project") != project_name:
         pytest.fail("coordinator container does not belong to the requested disposable project")
     bindings = (coordinator.get("NetworkSettings", {}).get("Ports") or {}).get("8000/tcp") or []
-    if not any(binding.get("HostPort") == "8000" for binding in bindings):
-        pytest.fail("disposable coordinator must be published on localhost port 8000")
+    parsed_url = urlsplit(COORDINATOR_URL)
+    expected_port = str(parsed_url.port or (443 if parsed_url.scheme == "https" else 80))
+    if not any(binding.get("HostPort") == expected_port for binding in bindings):
+        pytest.fail(f"disposable coordinator must be published on port {expected_port}")
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         context = browser.new_context()
         page = context.new_page()
-        page.goto("http://localhost:8000/")
+        page.goto(f"{COORDINATOR_URL}/")
         page.locator("#clear:enabled").wait_for(timeout=20000)
         yield page
         browser.close()
@@ -101,6 +105,71 @@ def test_adjacent_pixels_and_clear_at_zoom(page):
     assert color_at(page, 26, 0) == [255, 255, 255]
 
 
+def test_scaled_canvas_pointer_draws_the_selected_logical_pixel(page):
+    state = page.evaluate("""async () => {
+        const response = await fetch('/state');
+        return {status: response.status, body: await response.json()};
+    }""")
+    assert state["status"] == 200, state
+    page.locator("#zoom").fill("4")
+    page.locator("#color").evaluate("""input => {
+        input.value = '#12ab34';
+        input.dispatchEvent(new Event('input', {bubbles: true}));
+    }""")
+    canvas = page.locator("#canvas")
+    canvas.scroll_into_view_if_needed()
+    geometry = canvas.evaluate("""canvas => {
+        const rect = canvas.getBoundingClientRect();
+        return {
+            left: rect.left, top: rect.top, width: rect.width, height: rect.height,
+            viewportWidth: window.innerWidth, viewportHeight: window.innerHeight
+        };
+    }""")
+    visible_x = [
+        x for x in range(1000)
+        if 8 <= geometry["left"] + (x + 0.5) * geometry["width"] / 1000
+        < geometry["viewportWidth"] - 8
+    ]
+    visible_y = [
+        y for y in range(1000)
+        if 8 <= geometry["top"] + (y + 0.5) * geometry["height"] / 1000
+        < geometry["viewportHeight"] - 8
+    ]
+    coordinate = next(
+        ((x, y) for y in visible_y for x in visible_x
+         if f"{x},{y}" not in state["body"]["pixels"]),
+        None,
+    )
+    assert coordinate is not None, "no free canvas pixel is currently visible"
+    x, y = coordinate
+    point = {
+        "x": geometry["left"] + (x + 0.5) * geometry["width"] / 1000,
+        "y": geometry["top"] + (y + 0.5) * geometry["height"] / 1000,
+    }
+    assert canvas.evaluate(
+        "(canvas, point) => document.elementFromPoint(point.x, point.y) === canvas",
+        point,
+    ), f"canvas pixel is obscured at {point}"
+    try:
+        with page.expect_response(
+            lambda response: response.url.endswith("/draw")
+            and response.request.method == "POST"
+        ) as draw_response:
+            page.mouse.click(point["x"], point["y"])
+        response = draw_response.value
+        assert response.status == 200
+        result = response.json()
+        assert (result["x"], result["y"], result["color"]) == (x, y, "#12AB34")
+        refreshed = page.evaluate("""async () => {
+            const response = await fetch('/state');
+            return {status: response.status, body: await response.json()};
+        }""")
+        assert refreshed["status"] == 200, refreshed
+        assert refreshed["body"]["pixels"][f"{x},{y}"] == "#12AB34"
+    finally:
+        page.evaluate("fetch('/clear', {method: 'DELETE'})")
+
+
 def test_reconnect_restores_authoritative_canvas(page):
     draw(page, 25, 1, "#00ff00")
     try:
@@ -148,7 +217,7 @@ def test_offline_browser_resynchronizes_after_missed_clear_and_draw(page):
         "offline": True, "latency": 0, "downloadThroughput": 0, "uploadThroughput": 0,
     })
     peer = page.context.new_page()
-    peer.goto("http://localhost:8000/")
+    peer.goto(f"{COORDINATOR_URL}/")
     peer.locator("#clear:enabled").wait_for(timeout=20000)
     peer.locator("#clear").click()
     peer.wait_for_function("""() => {
@@ -367,7 +436,7 @@ def test_timelapse_renders_global_positions_and_playback_controls(page):
         assert verification["body"]["matches_live"]
         assert verification["body"]["matches_expected"]
 
-        page.goto("http://localhost:8000/admin/timelapse")
+        page.goto(f"{COORDINATOR_URL}/admin/timelapse")
         page.locator("#token").fill(token)
         page.locator("#load").click()
         page.wait_for_function(
@@ -375,7 +444,9 @@ def test_timelapse_renders_global_positions_and_playback_controls(page):
             ".some(option => option.value === id)",
             arg=checkpoint_id,
         )
+        page.locator("#position:enabled").wait_for(timeout=20000)
         page.locator("#checkpoint").select_option(value=checkpoint_id)
+        page.locator("#position:enabled").wait_for(timeout=20000)
 
         def show_frame(position):
             page.locator("#position").evaluate(
@@ -387,10 +458,11 @@ def test_timelapse_renders_global_positions_and_playback_controls(page):
                 position,
             )
             page.wait_for_function(
-                "(position) => document.querySelector('#status').textContent"
-                ".includes(`Position ${position} is coordinator-global.`)",
+                "(position) => document.querySelector('#position-label').textContent"
+                ".startsWith(`${position} ·`)",
                 arg=position,
             )
+            assert f"Position {position} is coordinator-global." in page.locator("#status").text_content()
 
         def frame_pixel(point):
             return page.locator("#frame").evaluate(
@@ -427,3 +499,50 @@ def test_timelapse_renders_global_positions_and_playback_controls(page):
                 return {status: response.status, body: await response.json()};
             }""")
             assert cleanup["status"] == 200, cleanup
+
+
+@pytest.mark.skipif(not os.getenv("ADMIN_TOKEN"), reason="fault dashboard test requires ADMIN_TOKEN")
+def test_fault_dashboard_requires_admin_auth_and_shows_live_status(page):
+    page.goto(f"{COORDINATOR_URL}/admin/fault-demo")
+    page.locator("#refresh").click()
+    page.wait_for_function(
+        "document.querySelector('#status').textContent === 'admin token required'"
+    )
+
+    page.locator("#token").fill(os.environ["ADMIN_TOKEN"])
+    page.locator("#refresh").click()
+    page.wait_for_function(
+        "document.querySelector('#status').textContent === 'Live API status refreshed.'",
+        timeout=20000,
+    )
+    live_status = page.locator("#shards").text_content()
+    assert '"service": "coordinator"' in live_status
+    assert '"shard_id": "shard-1"' in live_status
+    assert '"status": "healthy"' in live_status
+
+    page.goto(f"{COORDINATOR_URL}/")
+    draw(page, 8, 8, "#abcdef")
+    page.goto(f"{COORDINATOR_URL}/admin/fault-demo")
+    page.locator("#token").fill(os.environ["ADMIN_TOKEN"])
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator("#clear-canvas").click()
+    page.wait_for_function(
+        "document.querySelector('#status').textContent === 'Cleared 1 pixels from the shared canvas.'",
+        timeout=20000,
+    )
+
+
+def test_all_pages_fit_common_laptop_and_mobile_widths_without_script_errors(page):
+    page_errors = []
+    page.on("pageerror", lambda error: page_errors.append(str(error)))
+    routes = ("/", "/admin/timelapse", "/admin/fault-demo")
+    for width in (1280, 390):
+        page.set_viewport_size({"width": width, "height": 800})
+        for route in routes:
+            page.goto(f"{COORDINATOR_URL}{route}")
+            if route == "/":
+                page.locator("#clear:enabled").wait_for(timeout=20000)
+            assert page.evaluate(
+                "() => document.documentElement.scrollWidth <= window.innerWidth"
+            ), f"horizontal overflow at {width}px on {route}"
+    assert page_errors == []

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from shared.tiles import TILE_COLUMNS, TILE_ROWS, TileAddress, configured_shard_ids, shard_for_tile, tile_for_pixel
 
@@ -107,6 +107,7 @@ sessions: dict[str, str] = {}
 # Coordinate -> {color, owner} cache, refreshed from the shard stores on reads.
 pixels: dict[str, dict[str, str]] = {}
 SESSION_COOKIE = "canvas_session"
+SESSION_COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "false").strip().lower() == "true"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_SHARD_URLS = (
     "shard-1=http://shard-1:8001,"
@@ -116,6 +117,13 @@ DEFAULT_SHARD_URLS = (
 SHARD_HEALTH_TIMEOUT = httpx.Timeout(connect=1.0, read=2.0, write=1.0, pool=1.0)
 SHARD_OPERATION_TIMEOUT = httpx.Timeout(connect=1.0, read=5.0, write=5.0, pool=1.0)
 OWNERSHIP_DB_PATH = Path(os.getenv("OWNERSHIP_DB_PATH", str(Path(__file__).parent / "data" / "ownership.sqlite3")))
+
+
+def set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        SESSION_COOKIE, token, httponly=True, samesite="lax",
+        max_age=SESSION_TTL_SECONDS, secure=SESSION_COOKIE_SECURE,
+    )
 
 
 def ownership_for_tile(tile: TileAddress) -> tuple[str, int]:
@@ -159,12 +167,14 @@ def ownership_db() -> sqlite3.Connection:
         operation_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, participants TEXT NOT NULL,
         phase TEXT NOT NULL, coordinates TEXT NOT NULL DEFAULT '[]',
         history_finalized INTEGER NOT NULL DEFAULT 0, previous_pixels TEXT NOT NULL DEFAULT '[]',
-        positions TEXT NOT NULL DEFAULT '[]', action_order INTEGER)""")
+        positions TEXT NOT NULL DEFAULT '[]', action_order INTEGER,
+        clear_all INTEGER NOT NULL DEFAULT 0)""")
     clear_columns = {row[1] for row in connection.execute("PRAGMA table_info(clear_operations)")}
     for name, declaration in (
         ("previous_pixels", "TEXT NOT NULL DEFAULT '[]'"),
         ("positions", "TEXT NOT NULL DEFAULT '[]'"),
         ("action_order", "INTEGER"),
+        ("clear_all", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if name not in clear_columns:
             connection.execute(f"ALTER TABLE clear_operations ADD COLUMN {name} {declaration}")
@@ -237,6 +247,8 @@ def ownership_db() -> sqlite3.Connection:
         # Earlier completed Clears were not ordered with tile operations and
         # cannot be backfilled into replay history without inventing an order.
         connection.execute("UPDATE clear_operations SET history_finalized=1 WHERE phase='committed'")
+    if "clear_all" not in clear_columns:
+        connection.execute("ALTER TABLE clear_operations ADD COLUMN clear_all INTEGER NOT NULL DEFAULT 0")
     # Schema creation and compatibility migrations above use DML. Commit that
     # initialization before callers start their own explicit transactions.
     connection.commit()
@@ -393,7 +405,7 @@ async def finish_clear(operation_id: str) -> dict:
         raise ShardRequestError("coordinator", "clear operation not found", 404)
     participants = json.loads(op["participants"])
     prepared = await asyncio.gather(*(request_shard(s, "POST", f"/clear/{operation_id}/prepare",
-        params={"user_id": op["user_id"]}) for s in participants))
+        params={"user_id": op["user_id"], "clear_all": bool(op["clear_all"])}) for s in participants))
     if any(result.get("status") != "prepared" or result.get("operation_id") != operation_id
            or not isinstance(result.get("coordinates"), list) for result in prepared):
         raise ShardRequestError("coordinator", "a shard returned an invalid clear prepare receipt", 502)
@@ -404,7 +416,9 @@ async def finish_clear(operation_id: str) -> dict:
             raise ShardRequestError("coordinator", "a shard returned invalid clear coordinates", 502)
         for pixel in result.get("previous_pixels", []):
             if (not isinstance(pixel, dict) or type(pixel.get("x")) is not int
-                    or type(pixel.get("y")) is not int or pixel.get("owner") != op["user_id"]
+                    or type(pixel.get("y")) is not int
+                    or (not op["clear_all"] and pixel.get("owner") != op["user_id"])
+                    or not isinstance(pixel.get("owner"), str) or not pixel["owner"]
                     or not isinstance(pixel.get("color"), str)):
                 raise ShardRequestError("coordinator", "a shard returned invalid clear undo state", 502)
             previous_pixels.append(pixel)
@@ -426,9 +440,9 @@ async def finish_clear(operation_id: str) -> dict:
     positions = [position for result in finalized for position in result.get("positions", [])]
     with ownership_db() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute("SELECT user_id,action_order FROM clear_operations WHERE operation_id=?", (operation_id,)).fetchone()
+        row = connection.execute("SELECT user_id,action_order,clear_all FROM clear_operations WHERE operation_id=?", (operation_id,)).fetchone()
         action_order = row["action_order"]
-        if previous_pixels and action_order is None:
+        if previous_pixels and not row["clear_all"] and action_order is None:
             counter = connection.execute("SELECT next_action FROM user_action_counters WHERE user_id=?", (row["user_id"],)).fetchone()
             action_order = counter["next_action"] if counter else 1
             connection.execute(
@@ -438,7 +452,7 @@ async def finish_clear(operation_id: str) -> dict:
             )
             connection.execute("UPDATE clear_operations SET action_order=? WHERE operation_id=?",
                                (action_order, operation_id))
-        if previous_pixels:
+        if previous_pixels and not row["clear_all"]:
             add_undo_history(connection, row["user_id"], f"clear:{operation_id}", action_order, "clear",
                              {"operation_id": operation_id, "pixels": previous_pixels,
                               "positions": positions})
@@ -566,10 +580,11 @@ async def recover_unmaterialized_global_clears_once() -> int:
             participants = intent.get("participants")
             if not isinstance(participants, list) or not participants:
                 participants = list(routing_shard_ids())
+            clear_all = bool(intent.get("clear_all", False))
             connection.execute(
-                "INSERT INTO clear_operations(operation_id,user_id,participants,phase) "
-                "VALUES(?,?,?,'preparing')",
-                (operation["operation_id"], operation["user_id"], json.dumps(participants)),
+                "INSERT INTO clear_operations(operation_id,user_id,participants,phase,clear_all) "
+                "VALUES(?,?,?,'preparing',?)",
+                (operation["operation_id"], operation["user_id"], json.dumps(participants), int(clear_all)),
             )
             created += 1
     return created
@@ -1835,7 +1850,7 @@ async def transfer_endpoint(x: int, y: int, destination: str,
 def home(request: Request):
     token, _ = session_for(request.cookies.get(SESSION_COOKIE))
     response = FileResponse(Path(__file__).parent / "index.html")
-    response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", max_age=SESSION_TTL_SECONDS)
+    set_session_cookie(response, token)
     return response
 
 
@@ -1860,7 +1875,7 @@ async def get_state(request: Request):
     except (ShardRequestError, ValueError) as exc:
         raise HTTPException(status_code=503, detail="canvas storage is unavailable") from exc
     response = JSONResponse({"pixels": state["pixels"], "positions": state["positions"]})
-    response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", max_age=SESSION_TTL_SECONDS)
+    set_session_cookie(response, token)
     return response
 
 
@@ -1954,7 +1969,9 @@ def replay_tile_history(tile_id: str, operations: list[dict], through_sequence: 
         elif isinstance(payload, dict) and payload.get("kind") == "clear":
             coordinates = payload.get("coordinates")
             user_id = payload.get("user_id")
-            if not isinstance(user_id, str) or not isinstance(coordinates, list):
+            clear_all = payload.get("clear_all", False)
+            if (not isinstance(user_id, str) or not isinstance(coordinates, list)
+                    or type(clear_all) is not bool):
                 raise ValueError(f"invalid Clear replay event for {tile_id}")
             for point in coordinates:
                 if (not isinstance(point, dict) or type(point.get("x")) is not int
@@ -1962,7 +1979,7 @@ def replay_tile_history(tile_id: str, operations: list[dict], through_sequence: 
                         or tile_for_pixel(point["x"], point["y"]).tile_id != tile_id):
                     raise ValueError(f"invalid Clear replay event for {tile_id}")
                 key = f"{point['x']},{point['y']}"
-                if pixels.get(key, {}).get("owner") == payload.get("user_id"):
+                if clear_all or pixels.get(key, {}).get("owner") == payload.get("user_id"):
                     pixels.pop(key, None)
         elif isinstance(payload, dict) and payload.get("kind") == "undo":
             if (payload.get("outcome") not in ("undone", "skipped")
@@ -2121,8 +2138,7 @@ async def verify_replay_checkpoint(request: Request, x_admin_token: str | None =
 async def get_undo_state(request: Request):
     token, user_id = session_for(request.cookies.get(SESSION_COOKIE))
     response = JSONResponse({"available": undo_history_count(user_id), "limit": 10})
-    response.set_cookie(SESSION_COOKIE, token, httponly=True,
-                        samesite="lax", max_age=SESSION_TTL_SECONDS)
+    set_session_cookie(response, token)
     return response
 
 
@@ -2196,7 +2212,7 @@ async def draw(request: DrawRequest, http_request: Request):
         "tile_id": tile.tile_id, "shard_id": shard_id,
         "operation_id": operation_id, "epoch": committed.get("epoch", 1), "sequence": committed.get("sequence"),
     })
-    response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", max_age=SESSION_TTL_SECONDS)
+    set_session_cookie(response, token)
     return response
 
 
@@ -2404,15 +2420,12 @@ async def undo_last_draw(request: Request, x_operation_id: str | None = Header(d
     except ShardRequestError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     response = JSONResponse(result)
-    response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", max_age=SESSION_TTL_SECONDS)
+    set_session_cookie(response, token)
     return response
 
 
-@app.delete("/clear")
-async def clear_my_pixels(request: Request):
-    token, user_id = session_for(request.cookies.get(SESSION_COOKIE))
+async def perform_clear(operation_id: str, user_id: str, clear_all: bool = False) -> dict:
     shard_ids = routing_shard_ids()
-    operation_id = request.headers.get("X-Operation-ID") or str(uuid.uuid4())
     try:
         async with canvas_lock:
             assert_global_lane_open(operation_id)
@@ -2422,8 +2435,8 @@ async def clear_my_pixels(request: Request):
                 if connection.execute("SELECT 1 FROM undo_attempts WHERE status='pending' LIMIT 1").fetchone():
                     raise HTTPException(status_code=503, detail="undo recovery pending; retry its operation ID")
             with ownership_db() as connection:
-                old = connection.execute("SELECT user_id, phase, coordinates, history_finalized, positions, previous_pixels FROM clear_operations WHERE operation_id=?", (operation_id,)).fetchone()
-                if old and old["user_id"] != user_id:
+                old = connection.execute("SELECT user_id, phase, coordinates, history_finalized, positions, previous_pixels, clear_all FROM clear_operations WHERE operation_id=?", (operation_id,)).fetchone()
+                if old and (old["user_id"] != user_id or bool(old["clear_all"]) != clear_all):
                     raise HTTPException(status_code=409, detail="operation ID already belongs to another session")
                 if old is None and connection.execute(
                     "SELECT 1 FROM clear_operations WHERE phase != 'committed' LIMIT 1"
@@ -2433,21 +2446,25 @@ async def clear_my_pixels(request: Request):
                 journal_row = connection.execute(
                     "SELECT 1 FROM global_operations WHERE operation_id=?", (operation_id,)
                 ).fetchone()
+            intent = {"operation": "clear", "participants": shard_ids}
+            if clear_all:
+                intent["clear_all"] = True
             if not already_committed:
                 await ensure_global_history_baseline()
-                begin_global_operation(operation_id, "clear", user_id,
-                                       {"operation": "clear", "participants": shard_ids})
+                begin_global_operation(operation_id, "clear", user_id, intent)
             elif journal_row is not None:
-                begin_global_operation(operation_id, "clear", user_id,
-                                       {"operation": "clear", "participants": shard_ids})
+                begin_global_operation(operation_id, "clear", user_id, intent)
             if already_committed:
                 result = {"coordinates": json.loads(old["coordinates"]),
                           "positions": json.loads(old["positions"] or "[]"),
                           "previous_pixels": json.loads(old["previous_pixels"] or "[]")}
             committed_coordinates = json.loads(old["coordinates"]) if already_committed else None
             with ownership_db() as connection:
-                connection.execute("INSERT OR IGNORE INTO clear_operations(operation_id,user_id,participants,phase) VALUES(?,?,?,'preparing')",
-                                   (operation_id, user_id, json.dumps(shard_ids)))
+                connection.execute(
+                    "INSERT OR IGNORE INTO clear_operations(operation_id,user_id,participants,phase,clear_all) "
+                    "VALUES(?,?,?,'preparing',?)",
+                    (operation_id, user_id, json.dumps(shard_ids), int(clear_all)),
+                )
             if already_committed:
                 coordinates = [list(point) for point in committed_coordinates]
             else:
@@ -2467,12 +2484,33 @@ async def clear_my_pixels(request: Request):
             if not already_committed:
                 await manager.broadcast({"type": "clear", "pixels": coordinates,
                                          "positions": result["positions"]})
-            await manager.broadcast_user_state(user_id, undo_history_count(user_id))
+            if not clear_all:
+                await manager.broadcast_user_state(user_id, undo_history_count(user_id))
     except ShardRequestError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    response = JSONResponse({"status": "ok", "cleared": len(coordinates), "operation_id": operation_id})
-    response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", max_age=SESSION_TTL_SECONDS)
+
+    return {"status": "ok", "cleared": len(coordinates), "operation_id": operation_id}
+
+
+@app.delete("/clear")
+async def clear_my_pixels(request: Request):
+    token, user_id = session_for(request.cookies.get(SESSION_COOKIE))
+    operation_id = request.headers.get("X-Operation-ID") or str(uuid.uuid4())
+    result = await perform_clear(operation_id, user_id)
+    response = JSONResponse(result)
+    set_session_cookie(response, token)
     return response
+
+
+@app.post("/admin/clear")
+async def clear_canvas_admin(request: Request,
+                             x_admin_token: str | None = Header(default=None)):
+    expected_token = os.getenv("ADMIN_TOKEN")
+    if not expected_token or not secrets.compare_digest(x_admin_token or "", expected_token):
+        raise HTTPException(status_code=403, detail="admin token required")
+    operation_id = request.headers.get("X-Operation-ID") or str(uuid.uuid4())
+    result = await perform_clear(operation_id, "admin-global-clear", clear_all=True)
+    return {**result, "scope": "all"}
 
 
 @app.websocket("/ws")

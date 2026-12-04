@@ -10,7 +10,7 @@ $coordinatorUrl = "http://127.0.0.1:$testPort"
 
 $environmentNames = @(
     "COMPOSE_PROJECT_NAME", "COMPOSE_FILE", "FAULT_TEST_PORT", "ADMIN_TOKEN",
-    "COORDINATOR_URL", "RUN_DOCKER_INTEGRATION", "RUN_FAULT_INJECTION"
+    "COORDINATOR_URL", "SESSION_COOKIE_SECURE", "RUN_DOCKER_INTEGRATION", "RUN_FAULT_INJECTION"
 )
 $oldEnvironment = @{}
 foreach ($name in $environmentNames) {
@@ -29,6 +29,7 @@ try {
     $env:FAULT_TEST_PORT = "$testPort"
     $env:ADMIN_TOKEN = $adminToken
     $env:COORDINATOR_URL = $coordinatorUrl
+    $env:SESSION_COOKIE_SECURE = "false"
     $env:RUN_DOCKER_INTEGRATION = "1"
     $env:RUN_FAULT_INJECTION = "1"
 
@@ -65,9 +66,7 @@ try {
     if (-not $healthy) { throw "Isolated coordinator and shards did not become healthy" }
 
     & (Join-Path $repoRoot ".venv\Scripts\python.exe") -m pytest -v `
-        tests/integration/test_docker_services.py::test_admin_hash_verification_survives_isolated_service_restarts `
-        tests/integration/test_docker_services.py::test_transfer_recovers_after_coordinator_restart_and_destination_outage `
-        tests/integration/test_docker_services.py::test_transfer_recovers_when_source_returns
+        tests/integration -p no:cacheprovider
     $exitCode = $LASTEXITCODE
 } catch {
     Write-Error $_

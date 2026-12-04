@@ -118,7 +118,7 @@ def create_app(
             connection.execute("""CREATE TABLE IF NOT EXISTS clear_operations (
                 operation_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, phase TEXT NOT NULL,
                 coordinates TEXT NOT NULL DEFAULT '[]', history_finalized INTEGER NOT NULL DEFAULT 0,
-                previous_pixels TEXT NOT NULL DEFAULT '[]')""")
+                previous_pixels TEXT NOT NULL DEFAULT '[]', clear_all INTEGER NOT NULL DEFAULT 0)""")
             columns = {row[1] for row in connection.execute("PRAGMA table_info(clear_operations)")}
             if "history_finalized" not in columns:
                 connection.execute("ALTER TABLE clear_operations ADD COLUMN history_finalized INTEGER NOT NULL DEFAULT 0")
@@ -127,6 +127,8 @@ def create_app(
                 connection.execute("UPDATE clear_operations SET history_finalized=1 WHERE phase='committed'")
             if "previous_pixels" not in columns:
                 connection.execute("ALTER TABLE clear_operations ADD COLUMN previous_pixels TEXT NOT NULL DEFAULT '[]'")
+            if "clear_all" not in columns:
+                connection.execute("ALTER TABLE clear_operations ADD COLUMN clear_all INTEGER NOT NULL DEFAULT 0")
             connection.execute("""CREATE TABLE IF NOT EXISTS tile_ownership (
                 tile_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL,
                 next_sequence INTEGER NOT NULL DEFAULT 1, active INTEGER NOT NULL DEFAULT 1)""")
@@ -597,10 +599,16 @@ def create_app(
                     )
                 elif isinstance(payload, dict) and payload.get("kind") == "clear":
                     for point in payload["coordinates"]:
-                        connection.execute(
-                            "DELETE FROM pixels WHERE x=? AND y=? AND tile_id=? AND owner=?",
-                            (point["x"], point["y"], tile_id, payload["user_id"]),
-                        )
+                        if payload.get("clear_all", False):
+                            connection.execute(
+                                "DELETE FROM pixels WHERE x=? AND y=? AND tile_id=?",
+                                (point["x"], point["y"], tile_id),
+                            )
+                        else:
+                            connection.execute(
+                                "DELETE FROM pixels WHERE x=? AND y=? AND tile_id=? AND owner=?",
+                                (point["x"], point["y"], tile_id, payload["user_id"]),
+                            )
                 elif isinstance(payload, dict) and payload.get("kind") == "undo":
                     if payload.get("outcome") == "undone":
                         x, y = payload["x"], payload["y"]
@@ -732,10 +740,12 @@ def create_app(
                         kind = "clear"
                         clear_id = payload.get("clear_operation_id")
                         owner = payload.get("user_id")
+                        clear_all = payload.get("clear_all", False)
                         points = payload.get("coordinates")
                         valid = (common_valid and isinstance(clear_id, str) and clear_id
                                  and operation_id == f"clear:{clear_id}:{tile_id}"
                                  and isinstance(owner, str) and owner
+                                 and type(clear_all) is bool
                                  and isinstance(points, list) and len(points) > 0
                                  and all(isinstance(point, dict)
                                          and type(point.get("x")) is int and type(point.get("y")) is int
@@ -812,10 +822,16 @@ def create_app(
                         )
                     elif kind == "clear":
                         for point in points:
-                            connection.execute(
-                                "DELETE FROM pixels WHERE x=? AND y=? AND tile_id=? AND owner=?",
-                                (point["x"], point["y"], tile_id, owner),
-                            )
+                            if payload.get("clear_all", False):
+                                connection.execute(
+                                    "DELETE FROM pixels WHERE x=? AND y=? AND tile_id=?",
+                                    (point["x"], point["y"], tile_id),
+                                )
+                            else:
+                                connection.execute(
+                                    "DELETE FROM pixels WHERE x=? AND y=? AND tile_id=? AND owner=?",
+                                    (point["x"], point["y"], tile_id, owner),
+                                )
                     elif payload["outcome"] == "undone":
                         current = connection.execute(
                             "SELECT color, owner FROM pixels WHERE x=? AND y=?", (x, y)
@@ -873,25 +889,37 @@ def create_app(
         return {"removed": [{"x": row["x"], "y": row["y"]} for row in rows]}
 
     @service.post("/clear/{operation_id}/prepare")
-    def prepare_clear(operation_id: str, user_id: str = Query(min_length=1, max_length=100)) -> dict:
+    def prepare_clear(operation_id: str, user_id: str = Query(min_length=1, max_length=100),
+                      clear_all: bool = False) -> dict:
         with database_connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            previous = connection.execute("SELECT user_id, coordinates, previous_pixels FROM clear_operations WHERE operation_id = ?", (operation_id,)).fetchone()
+            previous = connection.execute("SELECT user_id, coordinates, previous_pixels, clear_all FROM clear_operations WHERE operation_id = ?", (operation_id,)).fetchone()
             if previous:
-                if previous["user_id"] != user_id:
+                if previous["user_id"] != user_id or bool(previous["clear_all"]) != clear_all:
                     raise HTTPException(status_code=409, detail="clear operation ID conflict")
                 return {"status": "prepared", "operation_id": operation_id,
                         "coordinates": json.loads(previous["coordinates"]),
                         "previous_pixels": json.loads(previous["previous_pixels"])}
-            rows = connection.execute(
-                """SELECT p.x, p.y, p.tile_id, p.color, p.owner FROM pixels p
-                   JOIN tile_ownership o ON o.tile_id = p.tile_id
-                   WHERE p.owner = ? AND o.active = 1 ORDER BY p.y, p.x""", (user_id,)
-            ).fetchall()
+            if clear_all:
+                rows = connection.execute(
+                    """SELECT p.x, p.y, p.tile_id, p.color, p.owner FROM pixels p
+                       JOIN tile_ownership o ON o.tile_id = p.tile_id
+                       WHERE o.active = 1 ORDER BY p.y, p.x"""
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """SELECT p.x, p.y, p.tile_id, p.color, p.owner FROM pixels p
+                       JOIN tile_ownership o ON o.tile_id = p.tile_id
+                       WHERE p.owner = ? AND o.active = 1 ORDER BY p.y, p.x""", (user_id,)
+                ).fetchall()
             coords = [{"x": row["x"], "y": row["y"]} for row in rows]
             previous_pixels = [dict(row) for row in rows]
-            connection.execute("INSERT INTO clear_operations(operation_id,user_id,phase,coordinates,previous_pixels) VALUES(?,?,?,?,?)",
-                               (operation_id, user_id, "prepared", json.dumps(coords), json.dumps(previous_pixels)))
+            connection.execute(
+                "INSERT INTO clear_operations(operation_id,user_id,phase,coordinates,previous_pixels,clear_all) "
+                "VALUES(?,?,?,?,?,?)",
+                (operation_id, user_id, "prepared", json.dumps(coords), json.dumps(previous_pixels),
+                 int(clear_all)),
+            )
         return {"status": "prepared", "operation_id": operation_id, "coordinates": coords,
                 "previous_pixels": previous_pixels}
 
@@ -904,10 +932,18 @@ def create_app(
                 raise HTTPException(status_code=404, detail="clear was not prepared")
             coords = json.loads(operation["coordinates"])
             if operation["phase"] not in {"committed", "finalized"}:
-                for point in coords:
-                    tile = tile_for_pixel(point["x"], point["y"])
-                    connection.execute("DELETE FROM pixels WHERE x = ? AND y = ? AND owner = ? AND tile_id = ?",
-                                       (point["x"], point["y"], operation["user_id"], tile.tile_id))
+                if operation["clear_all"]:
+                    for pixel in json.loads(operation["previous_pixels"]):
+                        tile = tile_for_pixel(pixel["x"], pixel["y"])
+                        connection.execute(
+                            "DELETE FROM pixels WHERE x=? AND y=? AND owner=? AND tile_id=?",
+                            (pixel["x"], pixel["y"], pixel["owner"], tile.tile_id),
+                        )
+                else:
+                    for point in coords:
+                        tile = tile_for_pixel(point["x"], point["y"])
+                        connection.execute("DELETE FROM pixels WHERE x = ? AND y = ? AND owner = ? AND tile_id = ?",
+                                           (point["x"], point["y"], operation["user_id"], tile.tile_id))
                 connection.execute("UPDATE clear_operations SET phase='committed' WHERE operation_id=?", (operation_id,))
         return {"status": "committed", "operation_id": operation_id, "coordinates": coords}
 
@@ -932,6 +968,8 @@ def create_app(
                     "kind": "clear", "clear_operation_id": operation_id,
                     "user_id": operation["user_id"], "coordinates": tile_coords,
                 }
+                if operation["clear_all"]:
+                    payload["clear_all"] = True
                 existing = connection.execute(
                     "SELECT tile_id, epoch, sequence, payload FROM pixel_operations WHERE operation_id = ?", (event_id,)
                 ).fetchone()

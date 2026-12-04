@@ -197,7 +197,7 @@ docker compose restart shard-1
 docker compose down
 ```
 
-`docker compose down` keeps the three named data volumes. `docker compose down -v` deletes them and their records; reserve it for an intentional data reset. The test guide below does not delete volumes.
+`docker compose down` keeps the three named data volumes. Keep persistent volumes for normal shutdown and restart; the isolated test runners create and clean up only their own disposable volumes.
 
 ### Run tests
 
@@ -207,15 +207,21 @@ Local unit and API tests (the Docker integration test is skipped unless explicit
 python -m pytest -q tests -p no:cacheprovider
 ```
 
-Start the Compose services in one terminal. In another terminal, from the project root, run the real-container test:
+For Windows, run the complete real-container integration suite from the repository root using the isolated runner:
 
 ```powershell
-$env:RUN_DOCKER_INTEGRATION = "1"
-python -m pytest -q tests/integration -p no:cacheprovider
-Remove-Item Env:RUN_DOCKER_INTEGRATION
+.\scripts\test-fault-injection.ps1
 ```
 
-The integration test calls the host coordinator, runs HTTP requests inside actual shard containers with `docker compose exec`, inspects their mounted volume names, restarts shard-1, and checks that its record remains. It requires a running project. A skipped integration test is not evidence that Docker works.
+It provisions a uniquely named project, separate persistent volumes, and a random host port; it verifies health, collaboration, migration recovery, restart persistence, and hash verification, then removes only those generated resources. Do not point integration tests at the normal data-bearing stack because they restart services and write test state.
+
+The browser suite also has a Windows isolated runner. It uses Playwright Chromium and a separate random host port, so the normal project can remain online:
+
+```powershell
+.\scripts\test-browser-isolated.ps1
+```
+
+The browser suite tests canvas scaling and clearing, reconnect, missed-event resynchronization, duplicate events, partial failure recovery, and global-position timelapse playback.
 
 ## C. Architecture and data flow
 
@@ -603,15 +609,15 @@ Use the PowerShell write/restart/read commands in the [README verification secti
 | Shared browser canvas and WebSocket draw/clear updates | Implemented through the coordinator; draws broadcast after a shard commit. Local API tests use fake shard stores. |
 | Server-issued HTTP-only session cookie | Implemented; session map is in coordinator memory, not durable authentication. |
 | Current pixel owner and owner-specific clear | Implemented in shard SQLite rows. Durable prepare/commit/finalize records, stable browser operation IDs, per-tile Clear history, snapshot/import replay, restart recovery, and overwrite protection are implemented. Multi-shard Clear is recoverable but not atomic; an interruption can temporarily leave different shards at different phases. |
-| Coordinator and three independently configured shard containers | Compose/Dockerfiles are written. Actual startup has not been verified in this environment when Docker is unavailable. |
-| Shard health/info, infrastructure records, and routed pixel API | Implemented in source and covered by local app tests. Live Docker behavior is covered by an opt-in test that must be run against containers. |
-| Separate named volumes and persistence across restart | Configured; persistence is not considered proven until the real-container test passes. |
+| Coordinator and three independently configured shard containers | The active normal project and the isolated disposable project both reported healthy coordinator/shards; the isolated project was cleaned up afterward. |
+| Shard health/info, infrastructure records, and routed pixel API | Implemented and verified by unit and real-container integration tests. |
+| Separate named volumes and persistence across restart | Verified by inspection of distinct named mounts and the isolated real-container restart test. |
 | Tile mapping/routing and only-assigned-tile storage | Stage 3A implemented; deterministic modulo routing and shard-side ownership checks are locally tested. Previous runtime verification also exercised the normal Compose stack. |
 | Mutable ownership records, epochs, stale-epoch rejection, per-tile positions, draw/Clear operation IDs and deduplication | Implemented for tile-owned drawing and migration. Clear records use the same per-tile sequences as draws; a coordinator completion marker prevents migration replay while a Clear is partially finalized. |
 | Live tile migration, migration recovery, shard crash recovery | Implemented with a brief fenced cutover and durable transfer retry. Previous runtime verification reported migration to shard-4 at epoch 2, 24 operations committed during migration, stale epoch-1 rejection, and shard-4 restart persistence; isolated recovery tests were also reported passing. |
-| Per-tile durable checkpoints, replay, visible-canvas hash, and user-aware Undo | Implemented locally. Each session has at most ten recent undoable actions, including Clear; oldest eligible entries are evicted and newer writes are preserved. Hash excludes ownership and is placement-independent. Live Docker/browser verification is still pending. |
-| Global history, coordinated whole-canvas checkpoints, replay/hash verification, and restore barrier | Implemented in coordinator code through `GET /admin/history`, `POST /admin/checkpoints`, `POST /admin/history/verify`, and `POST /admin/checkpoints/restore`. Each event retains its independent per-tile cursor; replay uses coordinator commit positions and never infers global order from tile sequences. In-process coverage passes in the current Python run (98 passed, 1 skipped, 6 integration/browser tests deselected); live Docker verification remains outstanding. |
-| Browser timelapse/reference-frame UI and public hosting | The local timelapse page and global-frame API are implemented; in-process tests cover frame ordering and page delivery. A previous browser run reported 6 tests passed; it was not rerun in this audit. Public hosting is not deployed. |
+| Per-tile durable checkpoints, replay, visible-canvas hash, and user-aware Undo | Implemented, covered by the Python suite, and exercised in isolated container recovery and browser tests. Each session has at most ten recent undoable actions, including Clear; oldest eligible entries are evicted and newer writes are preserved. |
+| Global history, coordinated whole-canvas checkpoints, replay/hash verification, and restore barrier | Implemented through the documented admin APIs. Each event retains its independent per-tile cursor; replay uses coordinator commit positions and never infers global order from tile sequences. Unit and timelapse browser tests passed. |
+| Browser timelapse/reference-frame UI and public hosting | Timelapse playback and frame reconstruction passed the browser suite. Public hosting is prepared but not deployed or verified. |
 | Multiple coordinator replicas or cross-process WebSocket broadcast | Not implemented. The coordinator is a single point of failure. |
 
 ## Documentation maintenance rules for future phases

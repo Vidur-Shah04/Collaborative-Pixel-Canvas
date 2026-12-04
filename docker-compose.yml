@@ -10,6 +10,7 @@ services:
       SHARD_IDS: "${SHARD_IDS:-shard-1,shard-2,shard-3}"
       OWNERSHIP_DB_PATH: /data/ownership.sqlite3
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
     volumes:
       - coordinator_data:/data
     depends_on:

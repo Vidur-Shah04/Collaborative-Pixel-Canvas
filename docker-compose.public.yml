@@ -1,6 +1,8 @@
 services:
   coordinator:
     ports: !override []
+    environment:
+      SESSION_COOKIE_SECURE: "true"
 
   public-proxy:
     image: caddy:2-alpine

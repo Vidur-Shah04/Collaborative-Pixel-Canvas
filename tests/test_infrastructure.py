@@ -128,6 +128,44 @@ def test_shard_commits_and_clears_pixels_for_tiles_it_owns():
         database.unlink(missing_ok=True)
 
 
+def test_shard_global_clear_removes_pixels_from_all_owners_and_records_history():
+    database = Path(__file__).with_name(f".shard-global-clear-{uuid.uuid4().hex}.sqlite3")
+    try:
+        app = create_app("shard-2", 8002, database)
+        with TestClient(app) as client:
+            for x, owner in ((25, "session-a"), (26, "session-b")):
+                response = client.post(
+                    "/pixels",
+                    json={
+                        "x": x,
+                        "y": 0,
+                        "tile_id": "tile-00-01",
+                        "color": "#ff0000",
+                        "owner": owner,
+                    },
+                )
+                assert response.status_code == 201
+
+            prepared = client.post(
+                "/clear/admin-clear/prepare",
+                params={"user_id": "admin-global-clear", "clear_all": "true"},
+            )
+            assert prepared.status_code == 200
+            assert len(prepared.json()["previous_pixels"]) == 2
+            assert client.post("/clear/admin-clear/commit").status_code == 200
+            finalized = client.post("/clear/admin-clear/finalize")
+            assert finalized.status_code == 200
+            assert client.get("/pixels").json() == {"pixels": []}
+
+            operations = client.get("/tiles/tile-00-01/operations").json()["operations"]
+            clear_payload = operations[-1]["payload"]
+            assert clear_payload["kind"] == "clear"
+            assert clear_payload["clear_all"] is True
+            assert len(clear_payload["coordinates"]) == 2
+    finally:
+        database.unlink(missing_ok=True)
+
+
 def test_coordinator_reports_live_shard_checks_and_unavailable_shards(monkeypatch):
     monkeypatch.setenv("ADMIN_TOKEN", "shard-health-test-token")
     monkeypatch.setenv(

@@ -18,6 +18,7 @@ from shard.main import create_app as create_shard_app
 @pytest.fixture(autouse=True)
 def reset_memory_state(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "OWNERSHIP_DB_PATH", tmp_path / "ownership.sqlite3")
+    monkeypatch.setattr(main, "SESSION_COOKIE_SECURE", False)
     main.pixels.clear()
     main.sessions.clear()
     main.manager.active_connections.clear()
@@ -60,14 +61,17 @@ def reset_memory_state(monkeypatch, tmp_path):
             operation_id, action = path.removeprefix("/clear/").split("/")
             if action == "prepare":
                 previous = prepared_clears[shard_id].get(operation_id)
+                clear_all = params.get("clear_all", False)
                 coords = previous["coordinates"] if previous is not None else [
                     {"x": row["x"], "y": row["y"]} for row in records.values()
-                    if row["owner"] == params["user_id"]
+                    if clear_all or row["owner"] == params["user_id"]
                 ]
                 prior_pixels = previous["previous_pixels"] if previous is not None else [
-                    dict(row) for row in records.values() if row["owner"] == params["user_id"]
+                    dict(row) for row in records.values()
+                    if clear_all or row["owner"] == params["user_id"]
                 ]
                 prepared_clears[shard_id][operation_id] = {"user_id": params["user_id"],
+                    "clear_all": clear_all,
                     "coordinates": coords, "previous_pixels": prior_pixels}
                 return {"status": "prepared", "operation_id": operation_id,
                         "coordinates": coords, "previous_pixels": prior_pixels}
@@ -76,7 +80,7 @@ def reset_memory_state(monkeypatch, tmp_path):
                 coords = prepared["coordinates"]
                 for point in coords:
                     row = records.get((point["x"], point["y"]))
-                    if row and row["owner"] == prepared["user_id"]:
+                    if row and (prepared["clear_all"] or row["owner"] == prepared["user_id"]):
                         records.pop((point["x"], point["y"]))
                 return {"status": "committed", "operation_id": operation_id, "coordinates": coords}
             if action == "finalize":
@@ -265,8 +269,10 @@ def test_demo_pages_are_served_without_exposing_an_admin_token():
     assert "Global history player" in timelapse.text
     assert "Fault and recovery demo" in fault_demo.text
     assert "ADMIN_TOKEN" not in timelapse.text + fault_demo.text
-    assert "api('/admin/shards')" in fault_demo.text
-    assert "'X-Admin-Token':token.value" in fault_demo.text
+    assert 'api("/admin/shards")' in fault_demo.text
+    assert '"X-Admin-Token": token.value' in fault_demo.text
+    assert 'id="clear-canvas"' in fault_demo.text
+    assert 'api("/admin/clear"' in fault_demo.text
 
 
 def test_coordinator_routes_each_draw_to_the_deterministic_tile_owner():
@@ -380,6 +386,22 @@ def test_two_browser_sessions_have_distinct_server_generated_ids():
     # An extra client-supplied identity field cannot claim another session's pixels.
     alice.post("/draw", json={"x": 20, "y": 20, "color": "#ff0000", "user_id": bob_id})
     assert main.pixels["20,20"]["owner"] == alice_id
+
+
+def test_session_cookie_is_secure_only_when_configured(monkeypatch):
+    client = TestClient(main.app)
+
+    monkeypatch.setattr(main, "SESSION_COOKIE_SECURE", False)
+    local_cookie = client.get("/").headers["set-cookie"]
+    assert "HttpOnly" in local_cookie
+    assert "SameSite=lax" in local_cookie
+    assert "Secure" not in local_cookie
+
+    monkeypatch.setattr(main, "SESSION_COOKIE_SECURE", True)
+    secure_cookie = client.get("/").headers["set-cookie"]
+    assert "HttpOnly" in secure_cookie
+    assert "SameSite=lax" in secure_cookie
+    assert "Secure" in secure_cookie
 
 
 def test_websocket_requires_a_server_registered_session():
@@ -585,6 +607,74 @@ def test_admin_hash_verification_rejects_invalid_hash_and_missing_auth(monkeypat
     response = client.post("/admin/hash/verify", headers={"X-Admin-Token": "test-admin"},
                            json={"expected_hash": "bad"})
     assert response.status_code == 422
+
+
+def test_admin_clear_canvas_requires_auth_and_clears_every_session(monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
+    alice = TestClient(main.app)
+    bob = TestClient(main.app)
+    admin = TestClient(main.app)
+    alice.get("/")
+    bob.get("/")
+    alice.post("/draw", json={"x": 1, "y": 2, "color": "#abcdef"})
+    bob.post("/draw", json={"x": 26, "y": 2, "color": "#123456"})
+
+    unauthorized = admin.post("/admin/clear")
+    assert unauthorized.status_code == 403
+    assert alice.get("/state").json()["pixels"] == {
+        "1,2": "#ABCDEF",
+        "26,2": "#123456",
+    }
+
+    headers = {"X-Admin-Token": "test-admin", "X-Operation-ID": "admin-clear-all"}
+    with alice.websocket_connect("/ws") as socket:
+        assert socket.receive_json()["type"] == "state"
+        cleared = admin.post("/admin/clear", headers=headers)
+        assert cleared.status_code == 200
+        assert cleared.json()["scope"] == "all"
+        assert cleared.json()["cleared"] == 2
+        event = socket.receive_json()
+        assert event["type"] == "clear"
+        assert len(event["pixels"]) == 2
+
+    assert alice.get("/state").json()["pixels"] == {}
+    assert bob.get("/state").json()["pixels"] == {}
+    history = admin.get("/admin/history", headers={"X-Admin-Token": "test-admin"}).json()
+    clear_event = history["events"][-1]
+    _, alice_id = main.session_for(alice.cookies[main.SESSION_COOKIE])
+    _, bob_id = main.session_for(bob.cookies[main.SESSION_COOKIE])
+    assert clear_event["operation_type"] == "clear"
+    assert {change["before"]["owner"] for change in clear_event["changes"]} == {
+        alice_id,
+        bob_id,
+    }
+    alice.post("/draw", json={"x": 3, "y": 4, "color": "#fedcba"})
+    retry = admin.post("/admin/clear", headers=headers)
+    assert retry.status_code == 200
+    assert alice.get("/state").json()["pixels"] == {"3,4": "#FEDCBA"}
+
+
+def test_tile_history_replay_applies_admin_clear_to_all_owners():
+    tile_id = tile_for_pixel(1, 2).tile_id
+    result = main.replay_tile_history(
+        tile_id,
+        [{
+            "operation_id": "clear:admin-clear:tile",
+            "epoch": 1,
+            "sequence": 2,
+            "payload": {
+                "kind": "clear",
+                "clear_operation_id": "admin-clear",
+                "user_id": "admin-global-clear",
+                "clear_all": True,
+                "coordinates": [{"x": 1, "y": 2}],
+            },
+        }],
+        through_sequence=2,
+        baseline=[{"x": 1, "y": 2, "color": "#abcdef", "owner": "another-session"}],
+        baseline_sequence=1,
+    )
+    assert result == {}
 
 
 def test_admin_hash_verification_fails_closed_and_does_not_mutate_history(monkeypatch):
@@ -821,6 +911,16 @@ def test_multiple_tabs_sharing_a_session_receive_authoritative_undo_count():
         assert first.receive_json() == {"type": "undo_state", "available": 1, "limit": 10}
         assert second.receive_json()["type"] == "draw"
         assert second.receive_json() == {"type": "undo_state", "available": 1, "limit": 10}
+        with client.websocket_connect("/ws") as reconnected:
+            assert reconnected.receive_json()["undo_available"] == 1
+            undo = client.post("/undo", headers={"X-Operation-ID": "multi-tab-undo"})
+            assert undo.status_code == 200
+            for socket in (first, second, reconnected):
+                assert socket.receive_json()["type"] == "undo"
+                assert socket.receive_json() == {"type": "undo_state", "available": 0, "limit": 10}
+            duplicate = client.post("/undo", headers={"X-Operation-ID": "multi-tab-undo"})
+            assert duplicate.json() == undo.json()
+            assert client.get("/undo/state").json() == {"available": 0, "limit": 10}
 
 
 def test_reconnect_snapshot_recovers_missed_draw_and_clear():

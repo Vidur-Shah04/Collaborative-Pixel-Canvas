@@ -1,36 +1,292 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Canvas fault and recovery demo</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827">
+  <title>Canvas system demo</title>
   <style>
-    body{font:16px system-ui,sans-serif;max-width:1050px;margin:2rem auto;padding:0 1rem;background:#10141b;color:#e8edf5}
-    a{color:#87c7ff}button,input{font:inherit;padding:.5rem;margin:.25rem;background:#202a37;color:inherit;border:1px solid #526276;border-radius:5px}
-    pre{white-space:pre-wrap;background:#19212b;padding:1rem;border-radius:6px;overflow:auto}.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
-    .section{border-top:1px solid #354255;padding:1rem 0}#status{white-space:pre-wrap;color:#c3d2e5}
+    :root {
+      color-scheme: dark;
+      font: 16px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #e7edf7;
+      background: #0b1220;
+      --panel: #121d2c;
+      --raised: #182638;
+      --border: #2b3c52;
+      --muted: #9badc4;
+      --accent: #61d5c2;
+      --blue: #9acbff;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; background: radial-gradient(ellipse at 70% 0%, #14243a 0, #0b1220 55%); }
+    button, input { font: inherit; }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    button {
+      min-height: 42px; border: 1px solid var(--border); border-radius: 9px;
+      padding: 0 14px; color: #e7edf7; background: var(--raised); cursor: pointer;
+    }
+    button:hover { border-color: var(--blue); }
+    button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    input {
+      min-width: 0; min-height: 42px; border: 1px solid var(--border); border-radius: 9px;
+      padding: 0 11px; color: #edf3fa; background: #0d1725;
+    }
+    .shell { max-width: 1280px; margin: auto; padding: 22px clamp(16px, 3vw, 40px) 36px; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; gap: 20px; padding-bottom: 20px; border-bottom: 1px solid rgba(155, 173, 196, .18); }
+    .brand { display: flex; align-items: center; gap: 11px; color: #f3f7fc; font-weight: 750; }
+    .mark { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; color: #06221f; background: var(--accent); font-weight: 900; }
+    nav { display: flex; flex-wrap: wrap; gap: 18px; font-size: .9rem; }
+    .intro { padding: 26px 0 20px; }
+    .eyebrow { color: var(--accent); font-size: .76rem; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
+    h1 { margin: 8px 0; color: #f3f7fc; font-size: clamp(1.8rem, 3vw, 2.4rem); letter-spacing: -.035em; }
+    h2 { margin: 0; color: #f3f7fc; font-size: 1rem; }
+    p { color: var(--muted); }
+    .intro p { max-width: 820px; margin: 0; line-height: 1.6; }
+    .panel { border: 1px solid var(--border); border-radius: 14px; background: rgba(18, 29, 44, .94); box-shadow: 0 18px 45px rgba(0, 0, 0, .18); }
+    .auth { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; padding: 17px 18px; }
+    .auth label { display: grid; gap: 6px; color: #d7e1ef; font-size: .88rem; font-weight: 650; }
+    #token { width: min(390px, 75vw); }
+    #status { flex: 1 1 100%; margin: 0; color: #b7c8dd; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+    .section { min-width: 0; padding: 18px; }
+    .section > p { margin: 7px 0 14px; font-size: .88rem; line-height: 1.55; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+    .row input { flex: 1 1 140px; }
+    pre { min-height: 110px; max-height: 380px; overflow: auto; margin: 14px 0 0; padding: 13px; border: 1px solid #26384d; border-radius: 10px; color: #c9d8e9; background: #0c1522; white-space: pre-wrap; overflow-wrap: anywhere; font: .82rem/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .wide { grid-column: 1 / -1; }
+    .safe-note { border-left: 3px solid var(--accent); padding-left: 12px; }
+    .danger-button { border-color: #704b50; color: #ffc0c0; }
+    code { color: #b6e4ff; }
+    @media (max-width: 720px) {
+      .topbar { align-items: flex-start; flex-direction: column; }
+      nav { gap: 12px; }
+      .grid { grid-template-columns: 1fr; }
+      .wide { grid-column: auto; }
+    }
   </style>
 </head>
 <body>
-  <h1>Fault and recovery demo</h1>
-  <p>Uses coordinator APIs for shard health, checkpointing, hash verification, runtime registration, and tile transfer. Docker failure injection runs only through the repository’s isolated Compose script.</p>
-  <p><a href="/">Canvas</a> · <a href="/admin/timelapse">Global history player</a></p>
-  <div class="row"><label>Admin token <input id="token" type="password" autocomplete="off"></label><button id="refresh">Refresh status</button><button id="checkpoint">Create checkpoint</button></div>
-  <div class="section"><h2>Shard status</h2><pre id="shards">Not loaded</pre></div>
-  <div class="section"><h2>Runtime shard registration</h2><div class="row"><input id="shard" value="shard-4" aria-label="Shard ID"><input id="url" value="http://shard-4:8004" aria-label="Shard URL"><button id="register">Register</button></div></div>
-  <div class="section"><h2>Tile transfer</h2><div class="row"><label>Tile x <input id="tile-x" type="number" value="0"></label><label>Tile y <input id="tile-y" type="number" value="0"></label><label>Destination <input id="destination" value="shard-4"></label><button id="transfer">Transfer tile</button></div></div>
-  <div class="section"><h2>Hash verification</h2><div class="row"><input id="hash" placeholder="Expected SHA-256 hash" size="68"><button id="verify">Verify live canvas hash</button></div><button id="live-hash">Fill from current canvas</button></div>
-  <div class="section"><h2>Isolated failure demonstrations</h2><p>The script starts a uniquely named Compose project with separate volumes and tears down only that project. It does not use the normal project volumes.</p><pre>powershell -ExecutionPolicy Bypass -File .\scripts\test-fault-injection.ps1</pre><p>Run from the repository root after Docker Desktop is available. To inspect manual isolated steps, see <code>scripts/test-fault-injection.ps1</code>.</p></div>
-  <div id="status" role="status"></div>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/"><span class="mark" aria-hidden="true">PX</span>Collaborative Pixel Canvas</a>
+      <nav aria-label="Project pages">
+        <a href="/">Canvas</a>
+        <a href="/admin/timelapse">History player</a>
+        <a href="/admin/fault-demo" aria-current="page">System demo</a>
+      </nav>
+    </header>
+    <section class="intro">
+      <div class="eyebrow">Operational view · admin access required</div>
+      <h1>Fault and recovery demo</h1>
+      <p>Inspect live coordinator and shard responses, register a reachable shard, transfer a tile, and compare the current canvas hash. Container failure injection is available only through the isolated test workflow.</p>
+    </section>
+    <section class="panel auth" aria-label="Admin authentication">
+      <label for="token">Admin token
+        <input id="token" type="password" autocomplete="off" aria-label="Admin token">
+      </label>
+      <button id="refresh" type="button">Refresh live status</button>
+      <button id="checkpoint" type="button">Create checkpoint</button>
+      <p id="status" role="status" aria-live="polite">Enter the admin token to query protected system status.</p>
+    </section>
+    <div class="grid">
+      <section class="panel section wide">
+        <h2>Coordinator and shard status</h2>
+        <p>These values come from the live health and shard-membership APIs; configured and runtime-registered membership are shown separately.</p>
+        <pre id="shards">Not loaded</pre>
+      </section>
+      <section class="panel section">
+        <h2>Runtime shard registration</h2>
+        <p>Registration checks that the reachable service reports the requested identity. It does not rebalance tiles automatically.</p>
+        <div class="row">
+          <input id="shard" value="shard-4" aria-label="Shard ID">
+          <input id="url" placeholder="http(s)://reachable-shard:port" aria-label="Shard base URL">
+          <button id="register" type="button">Register shard</button>
+        </div>
+      </section>
+      <section class="panel section">
+        <h2>Tile transfer</h2>
+        <p>A transfer changes ownership for one tile after copying its snapshot and operation history. The source is briefly fenced during cutover.</p>
+        <div class="row">
+          <input id="tile-x" type="number" min="0" max="39" value="0" aria-label="Tile column">
+          <input id="tile-y" type="number" min="0" max="39" value="0" aria-label="Tile row">
+          <input id="destination" value="shard-4" aria-label="Destination shard">
+          <button id="transfer" type="button">Transfer tile</button>
+        </div>
+      </section>
+      <section class="panel section">
+        <h2>Canvas hash verification</h2>
+        <p>Compare a trusted SHA-256 reference with the current reconstructed canvas. This does not independently prove a historical frame.</p>
+        <div class="row">
+          <input id="hash" placeholder="Expected SHA-256 hash" aria-label="Expected canvas hash" autocomplete="off">
+          <button id="verify" type="button">Verify hash</button>
+          <button id="live-hash" type="button">Use current hash</button>
+        </div>
+      </section>
+      <section class="panel section">
+        <h2>Checkpoint</h2>
+        <p>Create a coordinated whole-canvas baseline for replay and history playback.</p>
+        <p class="safe-note">Restore and fault injection are not exposed as browser actions. Use the documented isolated workflow for destructive demonstrations.</p>
+      </section>
+      <section class="panel section">
+        <h2>Clear shared canvas</h2>
+        <p>Remove every pixel from every session. This is permanent and cannot be undone.</p>
+        <div class="row">
+          <button id="clear-canvas" class="danger-button" type="button">Clear entire canvas</button>
+        </div>
+      </section>
+      <section class="panel section wide">
+        <h2>Isolated failure demonstration</h2>
+        <p>The PowerShell script provisions a uniquely named Compose project with its own volumes, network, and host port, then cleans up only that generated project. It does not restart or remove the normal canvas stack.</p>
+        <pre>powershell -ExecutionPolicy Bypass -File .\scripts\test-fault-injection.ps1</pre>
+        <p>Run it from the repository root after Docker Desktop is available. The tested recovery sequence is recorded in the script and in the project documentation.</p>
+      </section>
+    </div>
+  </main>
   <script>
-    const token=document.querySelector('#token'),out=document.querySelector('#status');
-    async function api(path,options={}){const response=await fetch(path,{...options,headers:{'X-Admin-Token':token.value,...(options.headers||{})}});let data={};try{data=await response.json();}catch{}if(!response.ok)throw Error(data.detail||response.statusText);return data;}
-    async function refresh(){const [shards,hash,checkpoints]=await Promise.all([api('/admin/shards'),fetch('/hash').then(r=>r.json()),api('/admin/checkpoints')]);document.querySelector('#shards').textContent=JSON.stringify({shards:shards.shards,canvas_hash:hash.hash,pixels:hash.pixels,checkpoints:checkpoints.checkpoints},null,2);out.textContent='Live coordinator APIs responded.';}
-    document.querySelector('#refresh').onclick=()=>refresh().catch(e=>out.textContent=e.message);
-    document.querySelector('#checkpoint').onclick=async()=>{try{const result=await api('/admin/checkpoints',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});out.textContent=JSON.stringify(result,null,2);await refresh();}catch(e){out.textContent=e.message;}};
-    document.querySelector('#register').onclick=async()=>{try{const result=await api('/admin/shards/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({shard_id:document.querySelector('#shard').value,base_url:document.querySelector('#url').value})});out.textContent=JSON.stringify(result,null,2);await refresh();}catch(e){out.textContent=e.message;}};
-    document.querySelector('#transfer').onclick=async()=>{try{const x=Number(document.querySelector('#tile-x').value),y=Number(document.querySelector('#tile-y').value),dest=encodeURIComponent(document.querySelector('#destination').value);const result=await api(`/admin/tiles/${x}/${y}/transfer?destination=${dest}`,{method:'POST'});out.textContent=JSON.stringify(result,null,2);await refresh();}catch(e){out.textContent=e.message;}};
-    document.querySelector('#live-hash').onclick=async()=>{try{const result=await fetch('/hash').then(r=>r.json());document.querySelector('#hash').value=result.hash;out.textContent=JSON.stringify(result,null,2);}catch(e){out.textContent=e.message;}};
-    document.querySelector('#verify').onclick=async()=>{try{const result=await api('/admin/hash/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_hash:document.querySelector('#hash').value})});out.textContent=JSON.stringify(result,null,2);}catch(e){out.textContent=e.message;}};
+    const token = document.querySelector("#token");
+    const out = document.querySelector("#status");
+
+    async function readJson(response) {
+      let data;
+      try {
+        data = await response.json();
+      } catch {
+        throw new Error(`Request failed (${response.status}); the server returned no JSON response.`);
+      }
+      if (!response.ok) throw new Error(data.detail || response.statusText);
+      return data;
+    }
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, {
+        ...options,
+        headers: { "X-Admin-Token": token.value, ...(options.headers || {}) },
+      });
+      return readJson(response);
+    }
+
+    async function publicApi(path) {
+      return readJson(await fetch(path));
+    }
+
+    async function refresh() {
+      out.textContent = "Reading current coordinator, shard, canvas, and checkpoint status...";
+      const [health, shards, hash, checkpoints] = await Promise.all([
+        publicApi("/health"),
+        api("/admin/shards"),
+        publicApi("/hash"),
+        api("/admin/checkpoints"),
+      ]);
+      document.querySelector("#shards").textContent = JSON.stringify({
+        coordinator: health,
+        shards: shards.shards,
+        canvas_hash: hash.hash,
+        visible_pixels: hash.pixels,
+        checkpoints: checkpoints.checkpoints,
+      }, null, 2);
+      out.textContent = "Live API status refreshed.";
+    }
+
+    document.querySelector("#refresh").addEventListener("click", () => {
+      refresh().catch((error) => { out.textContent = error.message; });
+    });
+    document.querySelector("#checkpoint").addEventListener("click", async () => {
+      try {
+        out.textContent = "Creating coordinated checkpoint...";
+        const result = await api("/admin/checkpoints", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        await refresh();
+        out.textContent = `Checkpoint ${result.checkpoint_id} completed at position ${result.commit_position}.`;
+      } catch (error) {
+        out.textContent = error.message;
+      }
+    });
+    document.querySelector("#clear-canvas").addEventListener("click", async (event) => {
+      if (!token.value) {
+        out.textContent = "Enter the admin token before clearing the canvas.";
+        return;
+      }
+      if (!window.confirm("Clear every pixel from the shared canvas? This cannot be undone.")) return;
+
+      const button = event.currentTarget;
+      const operationKey = "pendingAdminClearOperationId";
+      const operationId = localStorage.getItem(operationKey) || crypto.randomUUID();
+      localStorage.setItem(operationKey, operationId);
+      button.disabled = true;
+      try {
+        const result = await api("/admin/clear", {
+          method: "POST",
+          headers: { "X-Operation-ID": operationId },
+        });
+        localStorage.removeItem(operationKey);
+        try {
+          await refresh();
+          out.textContent = `Cleared ${result.cleared} pixels from the shared canvas.`;
+        } catch (error) {
+          out.textContent = `Canvas cleared (${result.cleared} pixels), but status refresh failed: ${error.message}`;
+        }
+      } catch (error) {
+        out.textContent = `${error.message} Retry to resume this clear operation.`;
+      } finally {
+        button.disabled = false;
+      }
+    });
+    document.querySelector("#register").addEventListener("click", async () => {
+      try {
+        const result = await api("/admin/shards/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shard_id: document.querySelector("#shard").value,
+            base_url: document.querySelector("#url").value,
+          }),
+        });
+        await refresh();
+        out.textContent = `Shard ${result.shard_id} registered (${result.membership}).`;
+      } catch (error) {
+        out.textContent = error.message;
+      }
+    });
+    document.querySelector("#transfer").addEventListener("click", async () => {
+      try {
+        const x = Number(document.querySelector("#tile-x").value);
+        const y = Number(document.querySelector("#tile-y").value);
+        const destination = encodeURIComponent(document.querySelector("#destination").value);
+        const result = await api(`/admin/tiles/${x}/${y}/transfer?destination=${destination}`, {
+          method: "POST",
+        });
+        await refresh();
+        out.textContent = JSON.stringify(result, null, 2);
+      } catch (error) {
+        out.textContent = error.message;
+      }
+    });
+    document.querySelector("#live-hash").addEventListener("click", async () => {
+      try {
+        const result = await publicApi("/hash");
+        document.querySelector("#hash").value = result.hash;
+        out.textContent = JSON.stringify(result, null, 2);
+      } catch (error) {
+        out.textContent = error.message;
+      }
+    });
+    document.querySelector("#verify").addEventListener("click", async () => {
+      try {
+        const result = await api("/admin/hash/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ expected_hash: document.querySelector("#hash").value }),
+        });
+        out.textContent = JSON.stringify(result, null, 2);
+      } catch (error) {
+        out.textContent = error.message;
+      }
+    });
   </script>
 </body>
 </html>

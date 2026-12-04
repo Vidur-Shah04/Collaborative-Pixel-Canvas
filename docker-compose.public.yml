@@ -1,0 +1,27 @@
+services:
+  coordinator:
+    ports: !override []
+    environment:
+      SESSION_COOKIE_SECURE: "true"
+
+  public-proxy:
+    image: caddy:2-alpine
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?Set PUBLIC_DOMAIN to the public hostname}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - coordinator
+    networks:
+      - canvas-net
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:
